@@ -162,7 +162,7 @@ class Map:
         with self.lock:
             return self.reference_keyframe
     
-    def cull_map_points(self, max_observations=2, max_age=10):
+    def cull_map_points(self, max_observations=1, max_age=5):
         """
         Cull bad map points from the map.
         
@@ -183,16 +183,18 @@ class Map:
                     map_points_to_remove.append(map_point_id)
                     continue
                 
-                # Check observation count
+                # Check observation count - ONLY remove points with ZERO observations
                 observations_count = map_point.get_observations_count()
-                if observations_count <= max_observations:
+                if observations_count == 0:
                     map_points_to_remove.append(map_point_id)
                     continue
                 
-                # Check age (simplified - could be more sophisticated)
-                # For now, we'll use a simple heuristic based on observations
-                if observations_count < 3 and len(map_point.get_observations()) < 2:
-                    map_points_to_remove.append(map_point_id)
+                # Check age - ONLY remove very old points with very few observations
+                # This is much more conservative to prevent total map loss
+                if observations_count == 1 and len(map_point.get_observations()) == 1:
+                    # Only remove single-observation points if they're very old
+                    # For now, we'll be very conservative and not remove them
+                    pass
             
             rospy.loginfo(f"  🔍 Found {len(map_points_to_remove)} map points to remove")
             

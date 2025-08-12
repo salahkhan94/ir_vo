@@ -23,6 +23,9 @@ class MapPoint:
         # Observations: {keyframe_id: feature_id}
         self.observations = {first_keyframe_id: first_feature_id}
         
+        # Frame observations: {frame_id: feature_id} for Bundle Adjustment
+        self.frame_observations = {first_keyframe_id: first_feature_id}
+        
         # Quality metrics
         self.observations_count = 1
         self.bad_observations_count = 0
@@ -56,7 +59,20 @@ class MapPoint:
         with self.lock:
             if keyframe_id not in self.observations:
                 self.observations[keyframe_id] = feature_id
+                self.frame_observations[keyframe_id] = feature_id
                 self.observations_count += 1
+    
+    def add_frame_observation(self, frame_id, feature_id):
+        """
+        Add a new frame observation of this map point for Bundle Adjustment.
+        
+        Args:
+            frame_id: ID of the frame observing this point
+            feature_id: Feature ID in the frame
+        """
+        with self.lock:
+            if frame_id not in self.frame_observations:
+                self.frame_observations[frame_id] = feature_id
     
     def remove_observation(self, keyframe_id):
         """
@@ -68,8 +84,21 @@ class MapPoint:
         with self.lock:
             if keyframe_id in self.observations:
                 del self.observations[keyframe_id]
+                if keyframe_id in self.frame_observations:
+                    del self.frame_observations[keyframe_id]
                 self.observations_count -= 1
                 self.bad_observations_count += 1
+    
+    def remove_frame_observation(self, frame_id):
+        """
+        Remove a frame observation of this map point.
+        
+        Args:
+            frame_id: ID of the frame to remove
+        """
+        with self.lock:
+            if frame_id in self.frame_observations:
+                del self.frame_observations[frame_id]
     
     def get_observations(self):
         """
@@ -80,6 +109,16 @@ class MapPoint:
         """
         with self.lock:
             return self.observations.copy()
+    
+    def get_frame_observations(self):
+        """
+        Get all frame observations of this map point for Bundle Adjustment.
+        
+        Returns:
+            Dictionary of {frame_id: feature_id}
+        """
+        with self.lock:
+            return self.frame_observations.copy()
     
     def get_observations_count(self):
         """
@@ -104,6 +143,19 @@ class MapPoint:
         with self.lock:
             return keyframe_id in self.observations
     
+    def is_observed_by_frame(self, frame_id):
+        """
+        Check if this map point is observed by a specific frame.
+        
+        Args:
+            frame_id: ID of the frame to check
+            
+        Returns:
+            True if observed, False otherwise
+        """
+        with self.lock:
+            return frame_id in self.frame_observations
+    
     def get_feature_id_in_keyframe(self, keyframe_id):
         """
         Get the feature ID of this map point in a specific keyframe.
@@ -116,6 +168,19 @@ class MapPoint:
         """
         with self.lock:
             return self.observations.get(keyframe_id, None)
+    
+    def get_feature_id_in_frame(self, frame_id):
+        """
+        Get the feature ID of this map point in a specific frame.
+        
+        Args:
+            frame_id: ID of the frame
+            
+        Returns:
+            Feature ID if observed, None otherwise
+        """
+        with self.lock:
+            return self.frame_observations.get(frame_id, None)
     
     def set_bad(self):
         """Mark this map point as bad."""

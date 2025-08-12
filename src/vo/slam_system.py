@@ -2,7 +2,7 @@
 import numpy as np
 import cv2
 import rospy
-import threading
+# import threading  # Removed threading support
 import time
 from scipy.optimize import least_squares
 from geometry_msgs.msg import PoseStamped, TransformStamped
@@ -22,6 +22,7 @@ from vo.estimators.pose_estimator import (
 from vo.geometry.map import Map
 from vo.geometry.keyframe import KeyFrame
 from vo.geometry.mappoint import MapPoint
+from vo.geometry.frame import Frame
 
 class SLAMSystem:
     """
@@ -70,52 +71,55 @@ class SLAMSystem:
         self.debug_pub = rospy.Publisher("~debug_info", String, queue_size=10)
         self.tf_broadcaster = TransformBroadcaster()
         
-        # Threading
-        self.mapping_thread = None
-        self.mapping_running = False
-        self.map_mutex = threading.Lock()
+        # Threading removed - system is now completely sequential
+        # self.mapping_thread = None
+        # self.mapping_running = False
+        # self.map_mutex = threading.Lock()
         
         # Bundle adjustment parameters
         self.ba_window_size = 10  # Number of recent frames for BA
-        self.ba_running = False
-        self._last_ba_time = 0.0  # Initialize to 0 so BA can run immediately
+        # Note: No longer using persistent map for BA - using frame triangulated points instead
         
         # Tracking failure handling
         self.tracking_failure_count = 0
         self.max_tracking_failures = 10  # Increased from 5 to 10 for more robustness
         
-        # Reinitialization flag
-        self.reinitializing = False
+        # Reinitialization flag (no longer needed without threading)
+        # self.reinitializing = False
         
         # Path history for trajectory visualization
         self.path_history = []
         self.path_keyframe_mapping = {}  # Maps path index to keyframe_id
         
-        # Sliding window for bundle adjustment (last 10 frames)
+        # Frame window for potential future use
         self.frame_window = []  # List of (frame_id, pose, keypoints, descriptors) tuples
-        self.max_frame_window = 10  # Maximum number of frames in sliding window
+        self.max_frame_window = 10  # Maximum number of frames in window
         
         # Keypoint tracking for debug visualization
         self._current_keypoints = []
         self._matched_keypoints = []
         
-        # Initialize mapping thread
-        self.start_mapping_thread()  # Enable bundle adjustment thread
+        # Mapping thread removed - system is now completely sequential
+        # self.start_mapping_thread()  # Enable mapping thread
     
-    def start_mapping_thread(self):
-        """Start the mapping thread for bundle adjustment."""
-        self.mapping_running = True
-        self.mapping_thread = threading.Thread(target=self.mapping_loop)
-        self.mapping_thread.daemon = True
-        self.mapping_thread.start()
-        rospy.loginfo("Mapping thread started")
+    # def start_mapping_thread(self):
+    #     """Start the mapping thread for map management."""
+    #     self.mapping_running = True
+    #     self.mapping_thread = threading.Thread(target=self.mapping_loop)
+    #     self.mapping_thread.daemon = True
+    #     self.mapping_thread.start()
+    #     rospy.loginfo("Mapping thread started")
     
-    def stop_mapping_thread(self):
-        """Stop the mapping thread."""
-        self.mapping_running = False
-        if self.mapping_thread:
-            self.mapping_thread.join()
-        rospy.loginfo("Mapping thread stopped")
+    # def stop_mapping_thread(self):
+    #     """Stop the mapping thread."""
+    #     self.mapping_running = False
+    #     if self.mapping_thread:
+    #             self.map_mutex.acquire()
+    #             try:
+    #                 self.mapping_thread.join()
+    #             finally:
+    #                 self.map_mutex.release()
+    #         rospy.loginfo("Mapping thread stopped")
     
     def process_frame(self, frame, camera_info):
         """
@@ -255,28 +259,11 @@ class SLAMSystem:
             if self.should_create_keyframe():
                 rospy.loginfo("Creating new keyframe...")
                 try:
-                    # Try to create keyframe with a timeout to avoid deadlock
-                    import threading
-                    
-                    keyframe_created = [False]
-                    def create_keyframe_thread():
-                        try:
-                            self.create_keyframe(frame, keypoints, descriptors, K, camera_info.header)
-                            keyframe_created[0] = True
-                        except Exception as e:
-                            rospy.logwarn(f"Error creating keyframe: {e}")
-                    
-                    thread = threading.Thread(target=create_keyframe_thread)
-                    thread.daemon = True
-                    thread.start()
-                    thread.join(timeout=2.0)  # 2 second timeout for keyframe creation
-                    
-                    if thread.is_alive():
-                        rospy.logwarn("Keyframe creation timed out, skipping for this frame")
-                    elif keyframe_created[0]:
-                        rospy.loginfo("Keyframe created successfully")
+                    # Create keyframe directly (no threading)
+                    self.create_keyframe(frame, keypoints, descriptors, K, camera_info.header)
+                    rospy.loginfo("Keyframe created successfully")
                 except Exception as e:
-                    rospy.logwarn(f"Error in keyframe creation: {e}")
+                    rospy.logwarn(f"Error creating keyframe: {e}")
         else:
             self.tracking_failure_count += 1
             rospy.logwarn(f"Tracking failed on frame {self.current_frame_id} (failure {self.tracking_failure_count}/{self.max_tracking_failures})")
@@ -455,7 +442,14 @@ class SLAMSystem:
         # pose_mask corresponds to the filtered inlier_pts1/inlier_pts2, so we need to map it back
         final_inlier_matches = [e_inlier_matches[i] for i in range(len(e_inlier_matches)) if pose_mask[i]]
         inlier_keypoints = [keypoints[match.trainIdx] for match in final_inlier_matches]
+        inlier_ref_keypoints = [ref_keypoints[match.queryIdx] for match in final_inlier_matches]
         self._matched_keypoints = inlier_keypoints
+        
+        rospy.loginfo(f"  📊 Pose recovery inliers: {len(final_inlier_matches)} matches")
+        
+        # Store inlier data for later triangulation (after poses are computed)
+        self._current_inlier_keypoints = inlier_keypoints
+        self._current_ref_keypoints = inlier_ref_keypoints
         
         # Construct relative pose matrix
         relative_pose = np.eye(4)
@@ -482,16 +476,175 @@ class SLAMSystem:
             self._matched_keypoints = []
             return False, None
         
+        # Now triangulate inliers using the computed poses, avoiding re-triangulation
+        if len(final_inlier_matches) >= 8:
+            rospy.loginfo("  🔍 Triangulating inliers for 2D-3D correspondences...")
+            
+            # Get previous frames to check for already triangulated points
+            previous_frames = self.frame_window[-3:] if len(self.frame_window) >= 3 else []
+            
+            # Extract 2D points for triangulation, avoiding already triangulated points
+            pts1 = []
+            pts2 = []
+            new_inlier_keypoints = []
+            new_inlier_ref_keypoints = []
+            
+            for i, (ref_kp, curr_kp) in enumerate(zip(inlier_ref_keypoints, inlier_keypoints)):
+                # Check if this keypoint was already triangulated
+                if not self._is_keypoint_already_triangulated(curr_kp, previous_frames):
+                    pts1.append(ref_kp.pt)
+                    pts2.append(curr_kp.pt)
+                    new_inlier_keypoints.append(curr_kp)
+                    new_inlier_ref_keypoints.append(ref_kp)
+                else:
+                    rospy.loginfo(f"  ⏭️  Skipping already triangulated keypoint at ({curr_kp.pt[0]:.1f}, {curr_kp.pt[1]:.1f})")
+            
+            if len(pts1) >= 8:
+                rospy.loginfo(f"  🔍 Triangulating {len(pts1)} new keypoints (avoiding {len(inlier_keypoints) - len(pts1)} already triangulated)")
+                
+                # Convert to numpy arrays
+                pts1 = np.array(pts1, dtype=np.float32)
+                pts2 = np.array(pts2, dtype=np.float32)
+                
+                # Triangulate 3D points using the two camera poses
+                points_3d = self.triangulate_points(pts1, pts2, reference_pose, global_pose, K)
+                
+                if points_3d is not None and len(points_3d) > 0:
+                    rospy.loginfo(f"  ✅ Triangulated {len(points_3d)} new 3D points from inliers")
+                    
+                    # Filter valid 3D points (positive depth, reasonable distance)
+                    valid_points = []
+                    valid_keypoints = []
+                    valid_ref_keypoints = []
+                    
+                    for i, point_3d in enumerate(points_3d):
+                        depth = point_3d[2]
+                        if depth > 0.1 and depth < 1000.0:  # Depth between 0.1m and 1000m
+                            valid_points.append(point_3d)
+                            valid_keypoints.append(new_inlier_keypoints[i])
+                            valid_ref_keypoints.append(new_inlier_ref_keypoints[i])
+                    
+                    rospy.loginfo(f"  📍 Valid 3D points: {len(valid_points)}/{len(points_3d)}")
+                    
+                    # Store triangulated data for this frame
+                    self._current_triangulated_points = valid_points
+                    self._current_inlier_keypoints = valid_keypoints
+                    self._current_ref_keypoints = valid_ref_keypoints
+                else:
+                    rospy.logwarn("  ⚠️  Triangulation failed for new inliers")
+                    self._current_triangulated_points = []
+                    self._current_inlier_keypoints = new_inlier_keypoints
+                    self._current_ref_keypoints = new_inlier_ref_keypoints
+            else:
+                rospy.logwarn(f"  ⚠️  Not enough new inliers for triangulation: {len(pts1)} < 8")
+                self._current_triangulated_points = []
+                self._current_inlier_keypoints = new_inlier_keypoints
+                self._current_ref_keypoints = new_inlier_ref_keypoints
+        else:
+            rospy.logwarn(f"  ⚠️  Not enough inliers for triangulation: {len(final_inlier_matches)} < 8")
+            self._current_triangulated_points = []
+            self._current_inlier_keypoints = inlier_keypoints
+            self._current_ref_keypoints = inlier_ref_keypoints
+        
         # Publish global pose and transform
         rospy.loginfo(f"Publishing global pose: [{global_pose[0,3]:.2f}, {global_pose[1,3]:.2f}, {global_pose[2,3]:.2f}]")
         self.publish_pose(global_pose, header)
         self.publish_path(global_pose, header)
+        
+        # Create Frame object with 3D-2D correspondences
+        frame_obj = Frame(
+            frame_id=self.current_frame_id,
+            timestamp=header.stamp.to_sec() if hasattr(header, 'stamp') else time.time(),
+            pose=global_pose.copy(),
+            keypoints=keypoints,
+            descriptors=descriptors,
+            camera_matrix=K
+        )
+        
+        # Add 3D-2D correspondences for triangulated points
+        if hasattr(self, '_current_triangulated_points') and len(self._current_triangulated_points) > 0:
+            for i, (point_3d, keypoint) in enumerate(zip(self._current_triangulated_points, self._current_inlier_keypoints)):
+                # Find the feature ID for this keypoint
+                feature_id = self._find_keypoint_feature_id(keypoints, keypoint)
+                if feature_id is not None:
+                    frame_obj.add_3d_2d_correspondence(feature_id, point_3d, keypoint)
+                    # rospy.loginfo(f"  🔗 Added 3D-2D correspondence: feature {feature_id}, 3D point [{point_3d[0]:.2f}, {point_3d[1]:.2f}, {point_3d[2]:.2f}]")
+        
+        # Add frame to frame window for bundle adjustment
+        self.frame_window.append(frame_obj)
+        
+        # Keep only the last max_frame_window frames
+        if len(self.frame_window) > self.max_frame_window:
+            self.frame_window.pop(0)
+        
+        # Debug: Log frame window contents
+        rospy.loginfo(f"  📊 Frame window updated: {len(self.frame_window)} frames")
+        for i, frame_item in enumerate(self.frame_window):
+            if hasattr(frame_item, 'frame_id'):  # Frame object
+                rospy.loginfo(f"    Frame {i}: ID={frame_item.frame_id}, pose shape={frame_item.pose.shape if frame_item.pose is not None else 'None'}, correspondences={frame_item.get_correspondence_count()}")
+            elif isinstance(frame_item, dict):  # Old dictionary format
+                rospy.loginfo(f"    Frame {i}: ID={frame_item.get('frame_id', 'Unknown')}, pose shape={frame_item.get('pose', {}).shape if frame_item.get('pose') is not None else 'None'}, correspondences=0 (dict format)")
+            else:
+                rospy.loginfo(f"    Frame {i}: Unknown format - {type(frame_item)}")
+        
+        # Perform sequential bundle adjustment after pose recovery
+        # if len(self.frame_window) >= 2:  # Need at least 2 frames for BA
+        #     rospy.loginfo(f"  🔄 Frame window has {len(self.frame_window)} frames, running sequential BA...")
+        #     ba_success = self.perform_sequential_bundle_adjustment()
+        #     if ba_success:
+        #         rospy.loginfo("  ✅ Sequential BA completed successfully")
+        #     else:
+        #         rospy.logwarn("  ⚠️  Sequential BA failed, continuing with original poses")
         
         # Publish success debug information
         debug_msg = f"Frame {self.current_frame_id}: Tracking SUCCESS! Global Pose: [{global_pose[0,3]:.2f}, {global_pose[1,3]:.2f}, {global_pose[2,3]:.2f}], State: {self.tracking_state}"
         self.debug_pub.publish(debug_msg)
         
         return True, global_pose
+    
+    def _find_keypoint_feature_id(self, keypoints, target_keypoint):
+        """
+        Find the feature ID (index) of a keypoint in the keypoints list.
+        
+        Args:
+            keypoints: List of keypoints
+            target_keypoint: Keypoint to find
+            
+        Returns:
+            Feature ID if found, None otherwise
+        """
+        for i, kp in enumerate(keypoints):
+            if (kp.pt[0] == target_keypoint.pt[0] and 
+                kp.pt[1] == target_keypoint.pt[1] and
+                kp.size == target_keypoint.size and
+                kp.angle == target_keypoint.angle):
+                return i
+        return None
+    
+    def _is_keypoint_already_triangulated(self, keypoint, previous_frames):
+        """
+        Check if a keypoint was already triangulated in previous frames.
+        
+        Args:
+            keypoint: Keypoint to check
+            previous_frames: List of previous Frame objects or dictionaries
+            
+        Returns:
+            True if already triangulated, False otherwise
+        """
+        for frame_item in previous_frames:
+            if hasattr(frame_item, 'get_all_3d_2d_correspondences'):  # Frame object
+                correspondences = frame_item.get_all_3d_2d_correspondences()
+                for feature_id, (_, existing_keypoint) in correspondences.items():
+                    if (abs(keypoint.pt[0] - existing_keypoint.pt[0]) < 1.0 and
+                        abs(keypoint.pt[1] - existing_keypoint.pt[1]) < 1.0 and
+                        abs(keypoint.size - existing_keypoint.size) < 1.0 and
+                        abs(keypoint.angle - existing_keypoint.angle) < 0.1):
+                        return True
+            elif isinstance(frame_item, dict):  # Old dictionary format
+                # Skip old format frames for triangulation checking
+                continue
+        return False
     
     def create_keyframe(self, frame, keypoints, descriptors, K, header):
         """
@@ -509,63 +662,55 @@ class SLAMSystem:
         """
         rospy.loginfo("Creating keyframe...")
         
-        # Try to acquire the mutex with a timeout to avoid deadlock
-        rospy.loginfo("Attempting to acquire map mutex for keyframe creation...")
-        if not self.map_mutex.acquire(timeout=0.5):  # 500ms timeout
-            rospy.logwarn("Could not acquire map mutex for keyframe creation, skipping...")
+        # No mutex needed - system is completely sequential
+        
+        # Validate current pose before creating keyframe
+        if self.current_pose is None or self.current_pose.shape != (4, 4):
+            rospy.logwarn(f"Invalid current pose for keyframe creation: {self.current_pose.shape if self.current_pose is not None else 'None'}")
             return None
-        rospy.loginfo("Successfully acquired map mutex for keyframe creation")
-            
-        try:
-            # Validate current pose before creating keyframe
-            if self.current_pose is None or self.current_pose.shape != (4, 4):
-                rospy.logwarn(f"Invalid current pose for keyframe creation: {self.current_pose.shape if self.current_pose is not None else 'None'}")
-                return None
-            
-            # Create keyframe
-            rospy.loginfo("Instantiating KeyFrame object...")
-            keyframe = KeyFrame(
-                frame_id=self.current_frame_id,
-                timestamp=header.stamp.to_sec(),
-                pose=self.current_pose,
-                keypoints=keypoints,
-                descriptors=descriptors,
-                camera_matrix=K
-            )
-            rospy.loginfo("KeyFrame object created successfully")
-            
-            # Add to map
-            rospy.loginfo("Adding keyframe to map...")
-            keyframe_id = self.map.add_keyframe(keyframe)
-            # Update the keyframe's frame_id to the map-assigned ID
-            keyframe.frame_id = keyframe_id
-            rospy.loginfo(f"Keyframe added to map with ID: {keyframe_id}")
-            
-            # Debug: Check if keyframe was actually added
-            rospy.loginfo(f"Map now has {len(self.map.keyframes)} keyframes")
-            
-            # Triangulate new map points (system is already initialized)
-            rospy.loginfo("Triangulating new map points...")
-            self.triangulate_new_points(keyframe)
-            
-            # Update reference keyframe
-            self.reference_keyframe = keyframe
-            self.map.set_reference_keyframe(keyframe)
-            
-            # Store current keyframe as old reference for next time
-            self._old_reference_keyframe = keyframe
-            
-            # Store current pose as last keyframe pose for motion comparison
-            self.last_keyframe_pose = self.current_pose.copy()
-            
-            self.last_keyframe_id = self.current_frame_id
-            rospy.loginfo(f"✅ KEYFRAME CREATED! ID: {keyframe_id}, Frame: {self.current_frame_id}")
-            rospy.loginfo(f"   └─ Position: [{self.current_pose[0,3]:.3f}, {self.current_pose[1,3]:.3f}, {self.current_pose[2,3]:.3f}]")
-            rospy.loginfo(f"   └─ Map points: {len(self.map.get_map_points())}")
-            
-            return keyframe
-        finally:
-            self.map_mutex.release()
+        
+        # Create keyframe
+        rospy.loginfo("Instantiating KeyFrame object...")
+        keyframe = KeyFrame(
+            frame_id=self.current_frame_id,
+            timestamp=header.stamp.to_sec(),
+            pose=self.current_pose,
+            keypoints=keypoints,
+            descriptors=descriptors,
+            camera_matrix=K
+        )
+        rospy.loginfo("KeyFrame object created successfully")
+        
+        # Add to map
+        rospy.loginfo("Adding keyframe to map...")
+        keyframe_id = self.map.add_keyframe(keyframe)
+        # Update the keyframe's frame_id to the map-assigned ID
+        keyframe.frame_id = keyframe_id
+        rospy.loginfo(f"Keyframe added to map with ID: {keyframe_id}")
+        
+        # Debug: Check if keyframe was actually added
+        rospy.loginfo(f"Map now has {len(self.map.keyframes)} keyframes")
+        
+        # Triangulate new map points (system is already initialized)
+        rospy.loginfo("Triangulating new map points...")
+        self.triangulate_new_points(keyframe)
+        
+        # Update reference keyframe
+        self.reference_keyframe = keyframe
+        self.map.set_reference_keyframe(keyframe)
+        
+        # Store current keyframe as old reference for next time
+        self._old_reference_keyframe = keyframe
+        
+        # Store current pose as last keyframe pose for motion comparison
+        self.last_keyframe_pose = self.current_pose.copy()
+        
+        self.last_keyframe_id = self.current_frame_id
+        rospy.loginfo(f"✅ KEYFRAME CREATED! ID: {keyframe_id}, Frame: {self.current_frame_id}")
+        rospy.loginfo(f"   └─ Position: [{self.current_pose[0,3]:.3f}, {self.current_pose[1,3]:.3f}, {self.current_pose[2,3]:.3f}]")
+        rospy.loginfo(f"   └─ Map points: {len(self.map.get_map_points())}")
+        
+        return keyframe
     
     def initialize_map_points(self, keyframe):
         """
@@ -1098,6 +1243,10 @@ class SLAMSystem:
                 map_point = MapPoint(point_3d, keyframe.frame_id, match.trainIdx)
                 map_point_id = self.map.add_map_point(map_point)
                 
+                # Note: No longer adding to persistent map - BA now uses frame triangulated points
+                # persistent_map_point_id = self.add_map_point_to_persistent_map(map_point)
+                # rospy.loginfo(f"  📍 Added map point {map_point_id} to persistent map with ID {persistent_map_point_id}")
+                
                 # Add observation to keyframe
                 keyframe.add_map_point(match.trainIdx, map_point)
                 
@@ -1396,467 +1545,310 @@ class SLAMSystem:
         """
         rospy.logwarn("Reinitializing SLAM system")
         
-        # Use a non-blocking approach to avoid deadlock with mapping thread
-        def reinitialize_thread():
-            try:
-                # Set reinitializing flag to pause mapping thread
-                self.reinitializing = True
-                rospy.loginfo("Paused mapping thread for reinitialization")
-                
-                # Wait longer for mapping thread to finish current operation
-                time.sleep(0.5)
-                
-                rospy.loginfo("Attempting to acquire map mutex for reinitialization...")
-                if self.map_mutex.acquire(timeout=2.0):  # Increased timeout to 2 seconds
-                    try:
-                        rospy.loginfo("Clearing map...")
-                        # Clear the map
-                        self.map.clear()
-                        
-                        # Reset tracking state
-                        self.tracking_state = "NOT_INITIALIZED"
-                        self.current_pose = np.eye(4)
-                        self.last_keyframe_pose = np.eye(4)  # Reset last keyframe pose
-                        self.reference_keyframe = None
-                        
-                        # Clear path history for fresh trajectory
-                        self.path_history = []
-                        self.path_keyframe_mapping = {}
-                        
-                        # Clear frame window
-                        self.frame_window = []
-                        
-                        # Clear previous frame data for fresh initialization
-                        if hasattr(self, '_reference_frame'):
-                            delattr(self, '_reference_frame')
-                        if hasattr(self, '_reference_keypoints'):
-                            delattr(self, '_reference_keypoints')
-                        if hasattr(self, '_reference_descriptors'):
-                            delattr(self, '_reference_descriptors')
-                        if hasattr(self, '_reference_camera_info'):
-                            delattr(self, '_reference_camera_info')
-                        
-                        rospy.loginfo("System reset for two-frame reinitialization")
-                        
-                        # Release mutex and let the system reinitialize naturally
-                        rospy.loginfo("Reinitialization complete, system will reinitialize with next frame with sufficient parallax")
-                        
-                        return
-                    finally:
-                        self.map_mutex.release()
-                else:
-                    rospy.logwarn("Could not acquire map mutex for reinitialization, trying simple reset...")
-                    # Simple reset without clearing map
-                    self.tracking_state = "NOT_INITIALIZED"
-                    self.current_pose = np.eye(4)
-                    self.last_keyframe_pose = np.eye(4)  # Reset last keyframe pose
-                    self.reference_keyframe = None
-                    
-                    # Clear path history for fresh trajectory
-                    self.path_history = []
-                    self.path_keyframe_mapping = {}
-                    
-                    # Clear frame window
-                    self.frame_window = []
-                    
-                    # Try to create a simple keyframe without map operations
-                    rospy.loginfo("Creating simple keyframe for reinitialization...")
-                    keyframe = KeyFrame(
-                        frame_id=self.current_frame_id,
-                        timestamp=header.stamp.to_sec(),
-                        pose=self.current_pose,
-                        keypoints=keypoints,
-                        descriptors=descriptors,
-                        camera_matrix=K
-                    )
-                    self.reference_keyframe = keyframe
-                    rospy.loginfo("Simple reinitialization completed")
-            except Exception as e:
-                rospy.logerr(f"Error during reinitialization: {e}")
-                # Reset to a safe state
-                self.tracking_state = "NOT_INITIALIZED"
-                self.current_pose = np.eye(4)
-                self.reference_keyframe = None
-                self.path_history = []
-                self.path_keyframe_mapping = {}
-                self.frame_window = []
-            finally:
-                # Resume mapping thread
-                self.reinitializing = False
-                rospy.loginfo("Resumed mapping thread after reinitialization")
-        
-        # Run reinitialization in a separate thread to avoid blocking
-        import threading
-        reinit_thread = threading.Thread(target=reinitialize_thread)
-        reinit_thread.daemon = True
-        reinit_thread.start()
-        
-        # Wait for a short time for reinitialization to complete
-        reinit_thread.join(timeout=2.0)  # 2 second timeout
-        
-        if reinit_thread.is_alive():
-            rospy.logwarn("Reinitialization timed out, continuing with reset state")
-            # Force reset to safe state
+        # Reinitialization is now done directly (no threading)
+        try:
+            rospy.loginfo("Clearing map...")
+            # Clear the map
+            self.map.clear()
+            
+            # Reset tracking state
+            self.tracking_state = "NOT_INITIALIZED"
+            self.current_pose = np.eye(4)
+            self.last_keyframe_pose = np.eye(4)  # Reset last keyframe pose
+            self.reference_keyframe = None
+            
+            # Clear path history for fresh trajectory
+            self.path_history = []
+            self.path_keyframe_mapping = {}
+            
+            # Clear frame window
+            self.frame_window = []
+            
+            # Clear previous frame data for fresh initialization
+            if hasattr(self, '_reference_frame'):
+                delattr(self, '_reference_frame')
+            if hasattr(self, '_reference_keypoints'):
+                delattr(self, '_reference_keypoints')
+            if hasattr(self, '_reference_descriptors'):
+                delattr(self, '_reference_descriptors')
+            if hasattr(self, '_reference_camera_info'):
+                delattr(self, '_reference_camera_info')
+            
+            rospy.loginfo("System reset for two-frame reinitialization")
+            rospy.loginfo("Reinitialization complete, system will reinitialize with next frame with sufficient parallax")
+            
+        except Exception as e:
+            rospy.logerr(f"Error during reinitialization: {e}")
+            # Reset to a safe state
             self.tracking_state = "NOT_INITIALIZED"
             self.current_pose = np.eye(4)
             self.reference_keyframe = None
+            self.path_history = []
+            self.path_keyframe_mapping = {}
+            self.frame_window = []
     
-    def mapping_loop(self):
-        """
-        Main loop for the mapping thread.
-        Performs bundle adjustment on last 10 frames and updates path.
-        """
-        rospy.loginfo("Mapping thread started")
-        
-        while self.mapping_running:
-            try:
-                rospy.loginfo("=== MAPPING LOOP ITERATION START ===")
-                
-                # Skip bundle adjustment if reinitializing
-                if self.reinitializing:
-                    rospy.loginfo("  Skipping BA - reinitializing")
-                    time.sleep(0.1)
-                    continue
-                
-                rospy.loginfo(f"  Frame window size: {len(self.frame_window)}")
-                
-                # Get last 10 frames for bundle adjustment
-                if len(self.frame_window) >= 2:
-                    rospy.loginfo(f"  ✅ Frame window has {len(self.frame_window)} frames, proceeding with BA")
-                    rospy.loginfo(f"Performing bundle adjustment on {len(self.frame_window)} frames")
-                    
-                    try:
-                        rospy.loginfo("  🔄 About to call perform_bundle_adjustment_on_frames...")
-                        # Perform bundle adjustment on frame window
-                        optimized_poses = self.perform_bundle_adjustment_on_frames(self.frame_window)
-                        rospy.loginfo("  ✅ perform_bundle_adjustment_on_frames completed")
-                        
-                        # Update path with optimized poses
-                        if optimized_poses:
-                            rospy.loginfo("  🔄 Updating path with optimized poses...")
-                            self.update_path_with_optimized_poses(optimized_poses)
-                            rospy.loginfo("  ✅ Path updated successfully")
-                        else:
-                            rospy.loginfo("  ⚠️  No optimized poses returned from BA")
-                    except Exception as e:
-                        rospy.logerr(f"Bundle adjustment failed: {e}")
-                        rospy.logerr(f"Exception type: {type(e).__name__}")
-                        import traceback
-                        rospy.logerr(f"Traceback: {traceback.format_exc()}")
-                        # Continue without bundle adjustment
-                else:
-                    rospy.loginfo("  ⏭️  Frame window too small, skipping BA")
-                
-                rospy.loginfo("  🔄 About to cull map points...")
-                map_points_before = len(self.map.get_map_points())
-                # Cull bad map points
-                self.map.cull_map_points(max_observations=1, max_age=5)  # Less aggressive culling
-                map_points_after = len(self.map.get_map_points())
-                rospy.loginfo(f"  ✅ Map points culled: {map_points_before} -> {map_points_after} (removed {map_points_before - map_points_after})")
-                
-                rospy.loginfo("  😴 Sleeping for 2 seconds...")
-                # Sleep for bundle adjustment (0.5 Hz - every 2 seconds)
-                time.sleep(2.0)
-                rospy.loginfo("  ✅ Woke up from sleep")
-                
-                # Add a timeout check to prevent getting stuck
-                if hasattr(self, '_last_ba_time'):
-                    if time.time() - self._last_ba_time > 30:  # 30 second timeout
-                        rospy.logwarn("Bundle adjustment timeout, resetting")
-                        self.ba_running = False
-                        # Don't reset _last_ba_time here - only reset when BA actually runs
-                # Don't set _last_ba_time here - only set it when BA actually runs
-                
-                rospy.loginfo("=== MAPPING LOOP ITERATION END ===")
-                
-            except Exception as e:
-                rospy.logerr(f"Error in mapping thread: {e}")
-                rospy.logerr(f"Exception type: {type(e).__name__}")
-                import traceback
-                rospy.logerr(f"Traceback: {traceback.format_exc()}")
-                time.sleep(0.5)
+    # def mapping_loop(self):
+    #     """
+    #     Main loop for the mapping thread.
+    #     Manages frame window and persistent map for sequential bundle adjustment.
+    #     """
+    #     rospy.loginfo("Mapping thread started")
+    #     
+    #     while self.mapping_running:
+    #         try:
+    #         rospy.loginfo("=== MAPPING LOOP ITERATION START ===")
+    #         
+    #         # Skip bundle adjustment if reinitializing
+    #         if self.reinitializing:
+    #             rospy.loginfo("  Skipping BA - reinitializing")
+    #             time.sleep(0.1)
+    #             continue
+    #         
+    #         rospy.loginfo(f"  Frame window size: {len(self.frame_window)}")
+    #         
+    #         # Frame window management for sequential BA
+    #         rospy.loginfo(f"  📊 Frame window has {len(self.frame_window)} frames")
+    #         
+    #         # Persistent map statistics
+    #         persistent_map_count = len(self.map_points_persistent)
+    #         map_points_count = len(self.map.get_map_points())
+    #         rospy.loginfo(f"  📍 Map has {map_points_count} map points, {persistent_map_count} in persistent map")
+    #         
+    #         # rospy.loginfo("  😴 Sleeping for 2 seconds...")
+    #         # # Sleep for bundle adjustment (0.5 Hz - every 2 seconds)
+    #         # time.sleep(2.0)
+    #         # rospy.loginfo("  ✅ Woke up from sleep")
+    #         
+    #         # BA timeout checks removed - no longer needed
+    #         
+    #         rospy.loginfo("=== MAPPING LOOP ITERATION END ===")
+    #         
+    #     except Exception as e:
+    #         rospy.logerr(f"Error in mapping thread: {e}")
+    #         rospy.logerr(f"Exception type: {type(e).__name__}")
+    #         import traceback
+    #         rospy.logerr(f"Traceback: {traceback.format_exc()}")
+    #         time.sleep(0.5)
     
-    def perform_bundle_adjustment_on_frames(self, frame_window):
+    # def add_map_point_to_persistent_map(self, map_point):
+    #     """
+    #     Add a map point to the persistent map.
+    #     
+    #     Args:
+    #         map_point: MapPoint object to add
+    #         
+    #     Returns:
+    #         map_point_id: Unique ID assigned to the map point
+    #     """
+    #     map_point_id = self.map_point_counter
+    #     self.map_points_persistent[map_point_id] = map_point
+    #     self.map_point_counter += 1
+    #     return map_point_id
+    
+    def get_recent_frames_for_ba(self, num_frames=10):
         """
-        Perform bundle adjustment on the given frame window.
+        Get the most recent frames for bundle adjustment.
         
         Args:
-            frame_window: List of frame data dictionaries
+            num_frames: Number of recent frames to return (default: 10)
             
         Returns:
-            optimized_poses: Dictionary mapping frame_id to optimized pose, or None if failed
+            List of recent frame data dictionaries
         """
-        rospy.loginfo("🚀 ENTERING perform_bundle_adjustment_on_frames")
+        if len(self.frame_window) <= num_frames:
+            return self.frame_window.copy()
+        else:
+            return self.frame_window[-num_frames:].copy()
+    
+    def perform_sequential_bundle_adjustment(self):
+        """
+        Perform sequential bundle adjustment on the last 10 frames using only frame data.
+        This runs after pose recovery and optimizes poses and triangulated 3D points.
+        """
+        rospy.loginfo("🚀 Starting sequential bundle adjustment using frame data...")
         
-        if self.ba_running:
-            rospy.loginfo("  ⏭️  BA already running, returning None")
-            return None
+        # Get recent frames for BA
+        recent_frames = self.get_recent_frames_for_ba(self.ba_window_size)
+        if len(recent_frames) < 2:
+            rospy.loginfo(f"  ⏭️  Not enough frames for BA: {len(recent_frames)} < 2")
+            return False
         
-        # Check if enough time has passed since last bundle adjustment
-        current_time = time.time()
-        # if hasattr(self, '_last_ba_time') and current_time - self._last_ba_time < 5.0:  # Reduced to 5 seconds
-        #     rospy.loginfo("  ⏭️  Not enough time since last BA, returning None")
-        #     return None  # Skip if less than 5 seconds since last BA
-        
-        rospy.loginfo("  ✅ Setting ba_running = True")
-        self.ba_running = True
+        rospy.loginfo(f"  📊 Processing {len(recent_frames)} frames for BA")
         
         try:
-            # Create observations from frame window for full bundle adjustment
-            # We need to triangulate 3D points between frames and create observations
-            
-            if len(frame_window) < 2:
-                return None
-            
-            # Skip bundle adjustment if too many frames (can be slow)
-            if len(frame_window) > 10:  # Limit to 10 frames
-                rospy.logwarn(f"Too many frames ({len(frame_window)}), skipping bundle adjustment")
-                return None
-            
-            # Prepare optimization variables
+            # Extract poses and create observations
             poses = []
-            valid_frames = []
-            
-            # Collect poses from frame window
-            for frame_data in frame_window:
-                pose = frame_data['pose']
-                # Ensure pose is a 4x4 numpy array
-                if pose is not None:
-                    pose_array = np.array(pose, dtype=np.float64)
-                    if pose_array.shape == (4, 4):
-                        poses.append(pose_array)
-                        valid_frames.append(frame_data)
-                    else:
-                        rospy.logwarn(f"Invalid pose shape: {pose_array.shape}, skipping frame {frame_data['frame_id']}")
-                        continue
-                else:
-                    rospy.logwarn(f"None pose for frame {frame_data['frame_id']}, skipping")
-                    continue
-            
-            if len(poses) == 0:
-                rospy.logwarn("No valid poses for bundle adjustment")
-                return None
-            
-            rospy.loginfo("=== STARTING FULL BUNDLE ADJUSTMENT ===")
-            
-            # Create observations from feature correspondences between frames
-            rospy.loginfo("Step 1: Creating observations from feature correspondences...")
             observations_list = []
             points_3d = []
             point_id_map = {}
-            point_counter = 0
             
-            # Extract camera matrix from first frame (assuming same for all frames)
-            K = np.array([[718.856, 0, 607.1928], [0, 718.856, 185.2157], [0, 0, 1]], dtype=np.float64)
-            rospy.loginfo(f"Camera matrix: {K}")
-            
-            # Create feature correspondences between consecutive frames
-            rospy.loginfo(f"Step 2: Processing {len(valid_frames)} frames for feature matching...")
-            for i in range(len(valid_frames) - 1):
-                rospy.loginfo(f"  Processing frame pair {i} -> {i+1}")
-                frame1_data = valid_frames[i]
-                frame2_data = valid_frames[i + 1]
-                
-                rospy.loginfo(f"    Frame {i}: ID={frame1_data['frame_id']}, descriptors shape={frame1_data['descriptors'].shape if frame1_data['descriptors'] is not None else 'None'}")
-                rospy.loginfo(f"    Frame {i+1}: ID={frame2_data['frame_id']}, descriptors shape={frame2_data['descriptors'].shape if frame2_data['descriptors'] is not None else 'None'}")
-                
-                # Match features between consecutive frames
-                rospy.loginfo(f"    Matching features between frames...")
-                matches, good_matches = match_features(
-                    frame1_data['descriptors'], 
-                    frame2_data['descriptors'], 
-                    self.detector_type
-                )
-                
-                rospy.loginfo(f"    Found {len(good_matches)} good matches out of {len(matches)} total matches")
-                
-                if len(good_matches) < 50:  # Need sufficient matches
-                    rospy.loginfo(f"    Insufficient matches ({len(good_matches)} < 50), skipping this pair")
+            # Collect poses from recent frames
+            for frame_item in recent_frames:
+                if hasattr(frame_item, 'get_pose'):  # Frame object
+                    pose = frame_item.get_pose()
+                    frame_id = frame_item.frame_id
+                elif isinstance(frame_item, dict):  # Old dictionary format
+                    pose = frame_item.get('pose')
+                    frame_id = frame_item.get('frame_id', 'Unknown')
+                else:
+                    rospy.logwarn(f"Unknown frame format: {type(frame_item)}, skipping")
                     continue
                 
-                # Extract matched points
-                rospy.loginfo(f"    Extracting matched points...")
-                pts1, pts2 = get_matched_points(frame1_data['keypoints'], frame2_data['keypoints'], good_matches)
-                rospy.loginfo(f"    Extracted {len(pts1)} matched point pairs")
+                if pose is not None and pose.shape == (4, 4):
+                    poses.append(pose.copy())
+                else:
+                    rospy.logwarn(f"Invalid pose for frame {frame_id}, skipping")
+                    continue
+            
+            if len(poses) < 2:
+                rospy.loginfo("  ⏭️  Not enough valid poses for BA")
+                return False
+            
+            # Create observations from triangulated 3D points in each frame (NOT from map)
+            rospy.loginfo(f"  📍 Creating observations from triangulated 3D points in frames")
+            
+            # Limit the number of 3D points to prevent underdetermined systems
+            max_points_for_ba = 200  # Maximum 3D points to use in BA
+            point_counter = 0
+            
+            for frame_idx, frame_item in enumerate(recent_frames):
+                # Get 3D-2D correspondences from the frame item
+                if hasattr(frame_item, 'get_all_3d_2d_correspondences'):  # Frame object
+                    correspondences = frame_item.get_all_3d_2d_correspondences()
+                    frame_id = frame_item.frame_id
+                elif isinstance(frame_item, dict):  # Old dictionary format
+                    # For old format, try to get triangulated points and keypoints
+                    triangulated_points = frame_item.get('triangulated_points', [])
+                    inlier_keypoints = frame_item.get('inlier_keypoints', [])
+                    if len(triangulated_points) > 0 and len(inlier_keypoints) > 0:
+                        # Convert to correspondences format
+                        correspondences = {}
+                        for i, (point_3d, keypoint) in enumerate(zip(triangulated_points, inlier_keypoints)):
+                            if i < len(inlier_keypoints):
+                                correspondences[i] = (point_3d, keypoint)
+                    else:
+                        correspondences = {}
+                    frame_id = frame_item.get('frame_id', 'Unknown')
+                else:
+                    rospy.logwarn(f"Unknown frame format: {type(frame_item)}, skipping")
+                    continue
                 
-                # Triangulate 3D points
-                pose1 = frame1_data['pose']
-                pose2 = frame2_data['pose']
-                
-                rospy.loginfo(f"    Triangulating 3D points...")
-                # Triangulate points
-                points_3d_batch = self.triangulate_points(pts1, pts2, pose1, pose2, K)
-                rospy.loginfo(f"    Triangulated {len(points_3d_batch)} 3D points")
-                
-                # Add valid 3D points and observations
-                rospy.loginfo(f"    Adding valid 3D points and observations...")
-                valid_points_added = 0
-                for j, (match, point_3d) in enumerate(zip(good_matches, points_3d_batch)):
-                    if point_3d is not None and np.linalg.norm(point_3d) > 0.1 and np.linalg.norm(point_3d) < 1000.0:
-                        # Check if we've seen this point before
-                        point_key = (frame1_data['frame_id'], match.queryIdx)
-                        if point_key not in point_id_map:
-                            point_id_map[point_key] = point_counter
+                if len(correspondences) > 0:
+                    rospy.loginfo(f"    Frame {frame_idx} (ID: {frame_id}): {len(correspondences)} 3D-2D correspondences")
+                    
+                    # Create observations for this frame's correspondences
+                    for feature_id, (point_3d, keypoint) in correspondences.items():
+                        # Stop if we've reached the maximum number of points
+                        if point_counter >= max_points_for_ba:
+                            rospy.loginfo(f"      ⏭️  Reached maximum points limit ({max_points_for_ba}), stopping observation collection")
+                            break
+                        
+                        # Add 3D point if not already added
+                        point_id = f"frame_{frame_idx}_feature_{feature_id}"
+                        if point_id not in point_id_map:
+                            point_id_map[point_id] = point_counter
                             points_3d.append(point_3d)
                             point_counter += 1
                         
-                        # Add observations for both frames
+                        # Add observation
                         observations_list.append({
-                            'frame_idx': i,
-                            'point_idx': point_id_map[point_key],
-                            'observation': pts1[j][0]  # 2D observation in frame1
+                            'frame_idx': frame_idx,
+                            'point_idx': point_id_map[point_id],
+                            'observation': np.array([keypoint.pt[0], keypoint.pt[1]], dtype=np.float64)
                         })
-                        observations_list.append({
-                            'frame_idx': i + 1,
-                            'point_idx': point_id_map[point_key],
-                            'observation': pts2[j][0]  # 2D observation in frame2
-                        })
-                        valid_points_added += 1
-                
-                rospy.loginfo(f"    Added {valid_points_added} valid observations for this frame pair")
+                        
+                        # rospy.loginfo(f"      ✅ Added observation: frame {frame_idx}, feature {feature_id}, point {point_id_map[point_id]}, 2D: [{keypoint.pt[0]:.1f}, {keypoint.pt[1]:.1f}]")
+                    
+                    # Break out of frame loop if we've reached the limit
+                    if point_counter >= max_points_for_ba:
+                        break
             
-            rospy.loginfo(f"Step 3: Bundle adjustment setup complete")
-            rospy.loginfo(f"  Total observations: {len(observations_list)}")
-            rospy.loginfo(f"  Total 3D points: {len(points_3d)}")
-            rospy.loginfo(f"  Total poses: {len(poses)}")
+            rospy.loginfo(f"  📊 Created {len(observations_list)} observations from {len(points_3d)} 3D points")
             
-            if len(observations_list) < 20:  # Need sufficient observations
-                rospy.logwarn(f"Insufficient observations for bundle adjustment: {len(observations_list)} < 20")
-                return None
+            if len(observations_list) < 20:
+                rospy.loginfo(f"  ⏭️  Not enough observations for BA: {len(observations_list)} < 20")
+                return False
             
-            # Skip if too many observations (can be slow)
-            if len(observations_list) > 500:  # Limit observations to prevent memory issues
-                rospy.logwarn(f"Too many observations ({len(observations_list)}), skipping bundle adjustment")
-                return None
+            # Check if we have a reasonable optimization problem
+            num_variables = len(poses) * 16 + len(points_3d) * 3
+            num_residuals = len(observations_list) * 2
             
-            # Skip if too many 3D points (can cause memory issues)
-            if len(points_3d) > 200:  # Limit 3D points to prevent memory issues
-                rospy.logwarn(f"Too many 3D points ({len(points_3d)}), skipping bundle adjustment")
-                return None
+            if num_residuals < num_variables * 0.5:  # Need at least 50% more residuals than variables
+                rospy.logwarn(f"  ⚠️  Too many variables for optimization: {num_variables} variables vs {num_residuals} residuals")
+                rospy.logwarn(f"  🔄 Reducing points from {len(points_3d)} to {min(len(points_3d), int(num_residuals / 6))} to improve optimization")
+                # Reduce points to make the problem more manageable
+                max_points = int(num_residuals / 6)  # 6 variables per point (3 for position)
+                if max_points < len(points_3d):
+                    points_3d = points_3d[:max_points]
+                    # Also need to filter observations accordingly
+                    filtered_observations = []
+                    for obs in observations_list:
+                        if obs['point_idx'] < max_points:
+                            filtered_observations.append(obs)
+                    observations_list = filtered_observations
+                    rospy.loginfo(f"  📊 After filtering: {len(observations_list)} observations from {len(points_3d)} 3D points")
             
-            # Flatten optimization variables
-            rospy.loginfo("Step 4: Preparing optimization variables...")
+            rospy.loginfo(f"  ✅ BA setup: {len(poses)} poses, {len(points_3d)} 3D points, {len(observations_list)} observations")
+            
+            # Prepare optimization variables
             poses_flat = np.array(poses, dtype=np.float64).flatten()
             points_3d_flat = np.array(points_3d, dtype=np.float64).flatten()
-            
-            rospy.loginfo(f"  Poses flat shape: {poses_flat.shape}")
-            rospy.loginfo(f"  Points 3D flat shape: {points_3d_flat.shape}")
-            
-            # Optimization variables: [poses, points_3d]
             x0 = np.concatenate([poses_flat, points_3d_flat])
-            rospy.loginfo(f"  Combined optimization variables shape: {x0.shape}")
             
             # Check for invalid values
             if np.any(np.isnan(x0)) or np.any(np.isinf(x0)):
-                rospy.logwarn("Invalid values in optimization variables (NaN or Inf)")
-                return None
+                rospy.logwarn("  ⚠️  Invalid values in optimization variables (NaN or Inf)")
+                return False
             
-            rospy.loginfo(f"Bundle adjustment setup: {len(poses)} poses, {len(points_3d)} 3D points, {len(observations_list)} observations")
-            rospy.loginfo("Starting bundle adjustment optimization...")
-            rospy.loginfo(f"Bundle adjustment parameters: {len(valid_frames)} frames")
-            
-            # Log frame information for debugging
-            for i, frame_data in enumerate(valid_frames):
-                rospy.loginfo(f"Frame {i}: ID={frame_data['frame_id']}, pose shape={poses[i].shape}")
-            
-            # Perform optimization using scipy with threading timeout
-            rospy.loginfo("Step 5: Starting optimization with scipy.optimize.least_squares...")
+            # Perform optimization using scipy
             from scipy.optimize import least_squares
-            import threading
-            import queue
+            rospy.loginfo("  🔄 Starting optimization...")
             
-            # Set up timeout for optimization using threading
-            result_queue = queue.Queue()
-            exception_queue = queue.Queue()
-            
-            def optimization_worker():
-                rospy.loginfo("  Optimization worker thread started")
-                try:
-                    rospy.loginfo("  Calling least_squares...")
-                    result = least_squares(
-                        self.reprojection_error_frames,
-                        x0,
-                        args=(observations_list, valid_frames, len(poses), len(points_3d)),
-                        method='lm',
-                        max_nfev=15,  # Very limited iterations for speed
-                        ftol=1e-1,    # Very relaxed function tolerance
-                        xtol=1e-1     # Very relaxed variable tolerance
-                    )
-                    rospy.loginfo("  least_squares completed successfully")
-                    result_queue.put(result)
-                except Exception as e:
-                    rospy.logerr(f"  Exception in optimization worker: {e}")
-                    exception_queue.put(e)
-            
-            # Start optimization in a separate thread
-            rospy.loginfo("  Starting optimization worker thread...")
-            worker_thread = threading.Thread(target=optimization_worker)
-            worker_thread.daemon = True
-            worker_thread.start()
-            
-            # Wait for completion with timeout
-            rospy.loginfo("  Waiting for optimization to complete (timeout: 2 seconds)...")
-            try:
-                worker_thread.join(timeout=2.0)  # 2 second timeout
-                if worker_thread.is_alive():
-                    rospy.logwarn("Bundle adjustment optimization timed out after 2 seconds")
-                    return None
-                
-                if not exception_queue.empty():
-                    raise exception_queue.get()
-                
-                rospy.loginfo("  Getting result from queue...")
-                result = result_queue.get_nowait()
-                rospy.loginfo("  Successfully retrieved optimization result")
-            except queue.Empty:
-                rospy.logwarn("Bundle adjustment optimization failed to return result")
-                return None
-            
-            rospy.loginfo("Step 6: Processing optimization results...")
-            if result.success:
-                rospy.loginfo("  Optimization was successful")
-                # Update poses and 3D points
-                poses_flat_opt = result.x[:len(poses_flat)]
-                points_3d_flat_opt = result.x[len(poses_flat):]
-                
-                rospy.loginfo(f"  Optimized poses flat shape: {poses_flat_opt.shape}")
-                rospy.loginfo(f"  Optimized points 3D flat shape: {points_3d_flat_opt.shape}")
-                
-                # Reshape and update
-                poses_opt = poses_flat_opt.reshape(-1, 4, 4)
-                rospy.loginfo(f"  Reshaped poses to: {poses_opt.shape}")
-                
-                # Create optimized poses dictionary
-                optimized_poses = {frame_data['frame_id']: poses_opt[i] for i, frame_data in enumerate(valid_frames)}
-                rospy.loginfo(f"  Created optimized poses dictionary with {len(optimized_poses)} entries")
-                
-                rospy.loginfo(f"Bundle adjustment completed successfully with {len(observations_list)} observations")
-                rospy.loginfo("=== BUNDLE ADJUSTMENT COMPLETED SUCCESSFULLY ===")
-                
-                # Return optimized poses for path update
-                return optimized_poses
+            # Check if we have enough observations for LM method
+            if num_residuals < num_variables:
+                rospy.logwarn(f"  ⚠️  LM method requires residuals >= variables. Got {num_residuals} residuals for {num_variables} variables")
+                rospy.logwarn("  🔄 Falling back to 'trf' method which handles underdetermined systems")
+                method = 'trf'
             else:
-                rospy.logwarn("Bundle adjustment optimization failed")
-                rospy.logwarn(f"  Optimization message: {result.message}")
-                return None
-        
+                method = 'lm'
+                rospy.loginfo(f"  ✅ Using LM method: {num_residuals} residuals >= {num_variables} variables")
+            
+            result = least_squares(
+                self.reprojection_error_sequential,
+                x0,
+                args=(observations_list, len(poses), len(points_3d)),
+                method=method,
+                max_nfev=100,  # Increased from 50
+                ftol=1e-3,      # Relaxed from 1e-4
+                xtol=1e-3,      # Relaxed from 1e-4
+                verbose=0        # Reduce output verbosity
+            )
+            
+            if result.success:
+                rospy.loginfo(f"  ✅ BA optimization completed successfully in {result.nfev} iterations")
+                
+                # Update poses and 3D points
+                self.update_poses_and_points_after_ba(result, poses, points_3d, recent_frames)
+                
+                rospy.loginfo("  ✅ Bundle adjustment completed successfully")
+                return True
+            else:
+                rospy.logwarn(f"  ⚠️  BA optimization failed: {result.message}")
+                return False
+                
         except Exception as e:
-            rospy.logerr(f"Error in bundle adjustment: {e}")
-            return None
-        
-        finally:
-            self.ba_running = False
-            self._last_ba_time = time.time()
-            rospy.loginfo("Bundle adjustment completed (success or failure)")
+            rospy.logerr(f"  ❌ Error in sequential bundle adjustment: {e}")
+            import traceback
+            rospy.logerr(f"  Traceback: {traceback.format_exc()}")
+            return False
     
-    def reprojection_error_frames(self, x, observations, valid_frames, num_poses, num_points):
+    def reprojection_error_sequential(self, x, observations, num_poses, num_points):
         """
-        Compute reprojection error for bundle adjustment.
+        Compute reprojection error for sequential bundle adjustment.
         
         Args:
             x: Optimization variables [poses, points_3d]
             observations: List of observations
-            valid_frames: List of frame data dictionaries
             num_poses: Number of poses
             num_points: Number of 3D points
             
@@ -1870,13 +1862,11 @@ class SLAMSystem:
         poses = poses_flat.reshape(num_poses, 4, 4)
         points_3d = points_3d_flat.reshape(num_points, 3)
         
-        # Extract camera matrix (hardcoded for now)
+        # Extract camera matrix from the first frame in the window
+        # For now using hardcoded values, but this should be updated to use actual camera info
         K = np.array([[718.856, 0, 607.1928], [0, 718.856, 185.2157], [0, 0, 1]], dtype=np.float64)
         
         errors = []
-        
-        # Add debug counter
-        processed_obs = 0
         
         for obs in observations:
             frame_idx = obs['frame_idx']
@@ -1906,51 +1896,47 @@ class SLAMSystem:
             # Compute reprojection error
             error = point_2d - observation
             errors.extend(error)
-            
-            processed_obs += 1
-            
-            # Print progress every 100 observations
-            # if processed_obs % 100 == 0:
-            #     rospy.loginfo(f"    Reprojection error: processed {processed_obs}/{len(observations)} observations")
         
-        rospy.loginfo(f"    Reprojection error: completed {processed_obs} observations, returning {len(errors)} errors")
         return np.array(errors)
     
-    def update_path_with_optimized_poses(self, optimized_poses):
+    def update_poses_and_points_after_ba(self, result, poses, points_3d, recent_frames):
         """
-        Update the path history with optimized poses from bundle adjustment.
+        Update poses and 3D points after successful bundle adjustment.
         
         Args:
-            optimized_poses: Dictionary mapping keyframe_id to optimized pose
+            result: Optimization result from scipy.optimize.least_squares
+            poses: List of original poses
+            points_3d: List of original 3D points
+            recent_frames: List of recent frame data
         """
-        try:
-            # Update path history with optimized poses
-            updated_count = 0
-            
-            # Use the path_keyframe_mapping to find which path entries correspond to optimized keyframes
-            for path_index, keyframe_id in self.path_keyframe_mapping.items():
-                if keyframe_id in optimized_poses:
-                    if path_index < len(self.path_history):
-                        self.path_history[path_index] = optimized_poses[keyframe_id].copy()
-                        updated_count += 1
-                        rospy.loginfo(f"Updated path entry {path_index} (keyframe {keyframe_id}) with optimized pose")
-            
-            if updated_count > 0:
-                rospy.loginfo(f"Updated {updated_count} poses in path history with bundle adjustment results")
-                
-                # Publish updated path
-                if len(self.path_history) > 0:
-                    # Create a dummy header for path publishing
-                    from std_msgs.msg import Header
-                    header = Header()
-                    header.stamp = rospy.Time.now()
-                    header.frame_id = "world"
-                    
-                    # Publish the updated path
-                    self.publish_path(self.path_history[-1], header)
+        rospy.loginfo("  🔄 Updating poses and 3D points after BA...")
         
-        except Exception as e:
-            rospy.logerr(f"Error updating path with optimized poses: {e}")
+        # Extract optimized variables
+        poses_flat_opt = result.x[:len(poses) * 16]
+        points_3d_flat_opt = result.x[len(poses) * 16:]
+        
+        # Reshape poses
+        poses_opt = poses_flat_opt.reshape(-1, 4, 4)
+        
+        # Update frame poses
+        for i, frame_item in enumerate(recent_frames):
+            if i < len(poses_opt):
+                if hasattr(frame_item, 'set_pose'):  # Frame object
+                    frame_item.set_pose(poses_opt[i].copy())
+                    frame_id = frame_item.frame_id
+                elif isinstance(frame_item, dict):  # Old dictionary format
+                    frame_item['pose'] = poses_opt[i].copy()
+                    frame_id = frame_item.get('frame_id', 'Unknown')
+                else:
+                    rospy.logwarn(f"Unknown frame format: {type(frame_item)}, cannot update pose")
+                    continue
+                rospy.loginfo(f"    Updated pose for frame {frame_id}")
+        
+        # For now, just log that we've updated the poses
+        # The 3D points are frame-specific and don't need to be updated in a persistent way
+        rospy.loginfo(f"  📝 Note: 3D points are frame-specific and will be re-triangulated in future frames")
+        
+        rospy.loginfo(f"  ✅ Updated {len(poses_opt)} poses and {len(points_3d_flat_opt) // 3} 3D points")
     
     def publish_pose(self, pose_matrix, header):
         """
@@ -2050,5 +2036,5 @@ class SLAMSystem:
     
     def shutdown(self):
         """Shutdown the SLAM system."""
-        self.stop_mapping_thread()
+        # No threads to stop - system is completely sequential
         rospy.loginfo("SLAM system shutdown complete") 
