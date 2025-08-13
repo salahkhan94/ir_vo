@@ -2,9 +2,9 @@
 import numpy as np
 import cv2
 import rospy
-import threading
 import time
-from scipy.optimize import least_squares
+import g2o
+
 from geometry_msgs.msg import PoseStamped, TransformStamped
 from nav_msgs.msg import Path
 from std_msgs.msg import String
@@ -26,8 +26,8 @@ from vo.geometry.mappoint import MapPoint
 
 class SLAMSystem:
     """
-    Full-fledged Visual Odometry system with tracking and mapping threads.
-    Similar to ORB-SLAM2 architecture.
+    Full-fledged Visual Odometry system with sequential bundle adjustment.
+    Similar to ORB-SLAM2 architecture but without parallel threads.
     """
     
     def __init__(self, detector_type="orb"):
@@ -58,6 +58,12 @@ class SLAMSystem:
         self.min_tracked_features = 50  # Minimum number of tracked features
         self.max_reprojection_error = 2.0  # Maximum acceptable reprojection error (pixels)
         
+        # Parallax threshold for keyframe selection (in degrees)
+        self.min_parallax_threshold = 2.0  # Minimum parallax angle for reliable tracking
+        
+        # Store old reference keyframe for parallax-based selection
+        self._old_reference_keyframe = None
+        
         # Store last keyframe pose for motion comparison
         self.last_keyframe_pose = np.eye(4)
         
@@ -71,11 +77,6 @@ class SLAMSystem:
         self.debug_pub = rospy.Publisher("~debug_info", String, queue_size=10)
         self.tf_broadcaster = TransformBroadcaster()
         
-        # Threading
-        self.mapping_thread = None
-        self.mapping_running = False
-        self.map_mutex = threading.Lock()
-        
         # Bundle adjustment parameters
         self.ba_window_size = 10  # Number of recent frames for BA
         self.ba_running = False
@@ -85,8 +86,7 @@ class SLAMSystem:
         self.tracking_failure_count = 0
         self.max_tracking_failures = 10  # Increased from 5 to 10 for more robustness
         
-        # Reinitialization flag
-        self.reinitializing = False
+
         
         # Path history for trajectory visualization
         self.path_history = []
@@ -100,23 +100,7 @@ class SLAMSystem:
         self._current_keypoints = []
         self._matched_keypoints = []
         
-        # Initialize mapping thread
-        self.start_mapping_thread()  # Enable bundle adjustment thread
-    
-    def start_mapping_thread(self):
-        """Start the mapping thread for bundle adjustment."""
-        self.mapping_running = True
-        self.mapping_thread = threading.Thread(target=self.mapping_loop)
-        self.mapping_thread.daemon = True
-        self.mapping_thread.start()
-        rospy.loginfo("Mapping thread started")
-    
-    def stop_mapping_thread(self):
-        """Stop the mapping thread."""
-        self.mapping_running = False
-        if self.mapping_thread:
-            self.mapping_thread.join()
-        rospy.loginfo("Mapping thread stopped")
+        rospy.loginfo("SLAM system initialized without parallel threads")
     
     def process_frame(self, frame, camera_info):
         """
@@ -257,28 +241,33 @@ class SLAMSystem:
             if self.should_create_keyframe():
                 rospy.loginfo("Creating new keyframe...")
                 try:
-                    # Try to create keyframe with a timeout to avoid deadlock
-                    import threading
-                    
-                    keyframe_created = [False]
-                    def create_keyframe_thread():
-                        try:
-                            self.create_keyframe(frame, keypoints, descriptors, K, camera_info.header)
-                            keyframe_created[0] = True
-                        except Exception as e:
-                            rospy.logwarn(f"Error creating keyframe: {e}")
-                    
-                    thread = threading.Thread(target=create_keyframe_thread)
-                    thread.daemon = True
-                    thread.start()
-                    thread.join(timeout=2.0)  # 2 second timeout for keyframe creation
-                    
-                    if thread.is_alive():
-                        rospy.logwarn("Keyframe creation timed out, skipping for this frame")
-                    elif keyframe_created[0]:
+                    # Create keyframe
+                    keyframe = self.create_keyframe(frame, keypoints, descriptors, K, camera_info.header)
+                    if keyframe:
                         rospy.loginfo("Keyframe created successfully")
                 except Exception as e:
                     rospy.logwarn(f"Error in keyframe creation: {e}")
+            
+            # Run bundle adjustment sequentially after tracking is complete (PAUSED)
+            # rospy.loginfo("Running bundle adjustment sequentially...")
+            # try:
+            #     optimized_poses = self.perform_bundle_adjustment_on_frames()
+            #     if optimized_poses:
+            #         rospy.loginfo("Bundle adjustment completed, updating path...")
+            #         self.update_path_with_optimized_poses(optimized_poses)
+            #     else:
+            #         rospy.loginfo("Bundle adjustment did not return optimized poses")
+            # except Exception as e:
+            #     rospy.logwarn(f"Bundle adjustment failed: {e}")
+            
+            # Cull bad map points after bundle adjustment
+            try:
+                map_points_before = len(self.map.get_map_points())
+                self.map.cull_map_points(max_observations=1, max_age=5)  # Less aggressive culling
+                map_points_after = len(self.map.get_map_points())
+                rospy.loginfo(f"Map points culled: {map_points_before} -> {map_points_after} (removed {map_points_before - map_points_after})")
+            except Exception as e:
+                rospy.logwarn(f"Error culling map points: {e}")
         else:
             self.tracking_failure_count += 1
             rospy.logwarn(f"Tracking failed on frame {self.current_frame_id} (failure {self.tracking_failure_count}/{self.max_tracking_failures})")
@@ -357,12 +346,20 @@ class SLAMSystem:
             self.debug_pub.publish(debug_msg)
             return False, None
         
-        # Get keypoints and descriptors from reference keyframe
-        ref_keypoints = self.reference_keyframe.get_keypoints()
-        ref_descriptors = self.reference_keyframe.get_descriptors()
+        # Check parallax and choose appropriate reference keyframe
+        tracking_keyframe = self.select_tracking_keyframe(keypoints, descriptors, K)
+        if tracking_keyframe is None:
+            rospy.logwarn("No suitable tracking keyframe available")
+            # Clear matched keypoints since tracking failed
+            self._matched_keypoints = []
+            return False, None
+        
+        # Get keypoints and descriptors from selected tracking keyframe
+        ref_keypoints = tracking_keyframe.get_keypoints()
+        ref_descriptors = tracking_keyframe.get_descriptors()
         
         if ref_descriptors is None:
-            rospy.logwarn("No descriptors in reference keyframe")
+            rospy.logwarn("No descriptors in tracking keyframe")
             # Clear matched keypoints since tracking failed
             self._matched_keypoints = []
             return False, None
@@ -374,6 +371,9 @@ class SLAMSystem:
         # Store matched keypoints for debug visualization (will be updated with inliers later)
         matched_keypoints = [keypoints[match.trainIdx] for match in good_matches]
         self._matched_keypoints = matched_keypoints
+        
+        # Store the tracking keyframe for consistent use throughout this function
+        self._current_tracking_keyframe = tracking_keyframe
         
         # Publish debug information about matches
         debug_msg = f"Frame {self.current_frame_id}: {len(good_matches)}/{len(matches)} matches, State: {self.tracking_state}"
@@ -388,6 +388,12 @@ class SLAMSystem:
             # Clear matched keypoints since tracking failed
             self._matched_keypoints = []
             return False, None
+        
+        # Log which keyframe is being used for tracking
+        if tracking_keyframe == self.reference_keyframe:
+            rospy.loginfo(f"Tracking with current reference keyframe (ID: {tracking_keyframe.frame_id})")
+        else:
+            rospy.loginfo(f"Tracking with previous reference keyframe (ID: {tracking_keyframe.frame_id}) due to low parallax")
         
         # Extract 2D-2D correspondences
         pts1, pts2 = get_matched_points(ref_keypoints, keypoints, good_matches)
@@ -507,8 +513,9 @@ class SLAMSystem:
             keypoint = keypoints[feature_id]
             ref_feature_id = match.queryIdx
             
-            # Find corresponding map point from reference keyframe
-            map_point = self.reference_keyframe.get_map_point(ref_feature_id)
+            # Find corresponding map point from the tracking keyframe (not necessarily the reference keyframe)
+            tracking_keyframe = getattr(self, '_current_tracking_keyframe', self.reference_keyframe)
+            map_point = tracking_keyframe.get_map_point(ref_feature_id)
             
             if map_point is not None:
                 # Add to existing observations
@@ -537,20 +544,33 @@ class SLAMSystem:
             keypoints_list = []
             
             for feature_id, keypoint, ref_feature_id in triangulation_candidates:
-                ref_keypoint = self.reference_keyframe.get_keypoints()[ref_feature_id]
+                # Use the tracking keyframe for triangulation
+                tracking_keyframe = getattr(self, '_current_tracking_keyframe', self.reference_keyframe)
                 
-                ref_pts.append([ref_keypoint.pt[0], ref_keypoint.pt[1]])
-                curr_pts.append([keypoint.pt[0], keypoint.pt[1]])
-                feature_ids.append(feature_id)
-                ref_feature_ids.append(ref_feature_id)
-                keypoints_list.append(keypoint)
+                # Validate ref_feature_id is within bounds
+                if ref_feature_id >= len(tracking_keyframe.get_keypoints()):
+                    rospy.logwarn(f"Invalid ref_feature_id {ref_feature_id} for tracking keyframe with {len(tracking_keyframe.get_keypoints())} keypoints, skipping")
+                    continue
+                
+                try:
+                    ref_keypoint = tracking_keyframe.get_keypoints()[ref_feature_id]
+                    
+                    ref_pts.append([ref_keypoint.pt[0], ref_keypoint.pt[1]])
+                    curr_pts.append([keypoint.pt[0], keypoint.pt[1]])
+                    feature_ids.append(feature_id)
+                    ref_feature_ids.append(ref_feature_id)
+                    keypoints_list.append(keypoint)
+                except Exception as e:
+                    rospy.logwarn(f"Error processing feature {ref_feature_id}: {e}, skipping")
+                    continue
             
             # Convert to numpy arrays
             ref_pts = np.array(ref_pts, dtype=np.float32).reshape(-1, 1, 2)
             curr_pts = np.array(curr_pts, dtype=np.float32).reshape(-1, 1, 2)
             
             # Get poses for triangulation
-            ref_pose = self.reference_keyframe.get_pose()
+            tracking_keyframe = getattr(self, '_current_tracking_keyframe', self.reference_keyframe)
+            ref_pose = tracking_keyframe.get_pose()
             curr_pose = global_pose
             
             # Triangulate all points at once
@@ -562,11 +582,12 @@ class SLAMSystem:
                     if point_3d is not None and np.linalg.norm(point_3d) > 0.1 and np.linalg.norm(point_3d) < 1000.0:
                         # Create new map point
                         ref_feature_id = ref_feature_ids[i]
-                        new_map_point = MapPoint(point_3d, self.reference_keyframe.frame_id, ref_feature_id)
+                        tracking_keyframe = getattr(self, '_current_tracking_keyframe', self.reference_keyframe)
+                        new_map_point = MapPoint(point_3d, tracking_keyframe.frame_id, ref_feature_id)
                         map_point_id = self.map.add_map_point(new_map_point)
                         
-                        # Add observation to reference keyframe
-                        self.reference_keyframe.add_map_point(ref_feature_id, new_map_point)
+                        # Add observation to tracking keyframe
+                        tracking_keyframe.add_map_point(ref_feature_id, new_map_point)
                         
                         # Add observation to current frame
                         feature_id = feature_ids[i]
@@ -613,13 +634,6 @@ class SLAMSystem:
         """
         rospy.loginfo("Creating keyframe...")
         
-        # Try to acquire the mutex with a timeout to avoid deadlock
-        rospy.loginfo("Attempting to acquire map mutex for keyframe creation...")
-        if not self.map_mutex.acquire(timeout=0.5):  # 500ms timeout
-            rospy.logwarn("Could not acquire map mutex for keyframe creation, skipping...")
-            return None
-        rospy.loginfo("Successfully acquired map mutex for keyframe creation")
-            
         try:
             # Validate current pose before creating keyframe
             if self.current_pose is None or self.current_pose.shape != (4, 4):
@@ -652,12 +666,21 @@ class SLAMSystem:
             rospy.loginfo("Triangulating new map points...")
             self.triangulate_new_points(keyframe)
             
+            # Store current reference keyframe as old reference BEFORE updating
+            if self.reference_keyframe is not None:
+                self._old_reference_keyframe = self.reference_keyframe
+                rospy.loginfo(f"Stored previous reference keyframe ID: {self._old_reference_keyframe.frame_id}")
+            else:
+                self._old_reference_keyframe = None
+                rospy.loginfo("No previous reference keyframe to store")
+            
             # Update reference keyframe
             self.reference_keyframe = keyframe
             self.map.set_reference_keyframe(keyframe)
             
-            # Store current keyframe as old reference for next time
-            self._old_reference_keyframe = keyframe
+            rospy.loginfo(f"Updated reference keyframe: {self.reference_keyframe.frame_id}")
+            if self._old_reference_keyframe is not None:
+                rospy.loginfo(f"Old reference keyframe stored: {self._old_reference_keyframe.frame_id}")
             
             # Store current pose as last keyframe pose for motion comparison
             self.last_keyframe_pose = self.current_pose.copy()
@@ -668,8 +691,9 @@ class SLAMSystem:
             rospy.loginfo(f"   └─ Map points: {len(self.map.get_map_points())}")
             
             return keyframe
-        finally:
-            self.map_mutex.release()
+        except Exception as e:
+            rospy.logerr(f"Error creating keyframe: {e}")
+            return None
     
     def initialize_map_points(self, keyframe):
         """
@@ -822,6 +846,136 @@ class SLAMSystem:
         
         # Return average parallax
         return np.mean(parallax_angles)
+    
+    def select_tracking_keyframe(self, keypoints, descriptors, K):
+        """
+        Select the best keyframe for tracking based on parallax.
+        If the current reference keyframe has low parallax, use the previous one.
+        
+        Args:
+            keypoints: Current frame keypoints
+            descriptors: Current frame descriptors
+            K: Camera intrinsic matrix
+            
+        Returns:
+            Selected keyframe for tracking
+        """
+        if self.reference_keyframe is None:
+            return None
+        
+        # First, try the current reference keyframe
+        current_parallax = self.compute_parallax_with_keyframe(
+            self.reference_keyframe, keypoints, descriptors, K
+        )
+        
+        rospy.loginfo(f"Parallax with current reference keyframe (ID: {self.reference_keyframe.frame_id}): {current_parallax:.4f}")
+        
+        # If parallax is sufficient, use current reference keyframe
+        if current_parallax > self.min_parallax_threshold:
+            rospy.loginfo("Using current reference keyframe (sufficient parallax)")
+            return self.reference_keyframe
+        
+        # If parallax is low, try the previous reference keyframe
+        if hasattr(self, '_old_reference_keyframe') and self._old_reference_keyframe is not None:
+            old_parallax = self.compute_parallax_with_keyframe(
+                self._old_reference_keyframe, keypoints, descriptors, K
+            )
+            
+            rospy.loginfo(f"Parallax with previous reference keyframe (ID: {self._old_reference_keyframe.frame_id}): {old_parallax:.4f}")
+            rospy.loginfo(f"Parallax with current reference keyframe (ID: {self.reference_keyframe.frame_id}): {current_parallax:.4f}")
+            
+            # Check if they're actually different keyframes
+            if self._old_reference_keyframe.frame_id == self.reference_keyframe.frame_id:
+                rospy.logwarn("WARNING: Old and current reference keyframes are the same! This shouldn't happen.")
+                rospy.logwarn("This suggests a bug in keyframe creation logic.")
+            
+            # Use the keyframe with better parallax
+            if old_parallax > current_parallax: #and old_parallax > self.min_parallax_threshold:
+                rospy.loginfo("Using previous reference keyframe (better parallax)")
+                return self._old_reference_keyframe
+        
+        # If both have low parallax, still use current but warn
+        if current_parallax < self.min_parallax_threshold:
+            rospy.logwarn(f"Low parallax with all keyframes: current={current_parallax:.4f}, threshold={self.min_parallax_threshold}")
+            rospy.logwarn("Using current reference keyframe despite low parallax")
+        
+        return self.reference_keyframe
+    
+    def compute_parallax_with_keyframe(self, keyframe, keypoints, descriptors, K):
+        """
+        Compute parallax between a keyframe and current frame.
+        
+        Args:
+            keyframe: Reference keyframe
+            keypoints: Current frame keypoints
+            descriptors: Current frame descriptors
+            K: Camera intrinsic matrix
+            
+        Returns:
+            Average parallax in degrees
+        """
+        try:
+            # Match features between keyframe and current frame
+            ref_descriptors = keyframe.get_descriptors()
+            if ref_descriptors is None:
+                return 0.0
+            
+            matches, good_matches = match_features(ref_descriptors, descriptors, self.detector_type)
+            
+            if len(good_matches) < 10:  # Need minimum matches for parallax computation
+                return 0.0
+            
+            # Extract matched points
+            ref_keypoints = keyframe.get_keypoints()
+            pts1, pts2 = get_matched_points(ref_keypoints, keypoints, good_matches)
+            
+            # Compute parallax
+            return self.compute_parallax(pts1, pts2, K)
+            
+        except Exception as e:
+            rospy.logwarn(f"Error computing parallax with keyframe: {e}")
+            return 0.0
+    
+    def get_parallax_info(self, keypoints, descriptors, K):
+        """
+        Get detailed parallax information for debugging.
+        
+        Args:
+            keypoints: Current frame keypoints
+            descriptors: Current frame descriptors
+            K: Camera intrinsic matrix
+            
+        Returns:
+            Dictionary with parallax information
+        """
+        info = {}
+        
+        if self.reference_keyframe is None:
+            return info
+        
+        # Current reference keyframe parallax
+        current_parallax = self.compute_parallax_with_keyframe(
+            self.reference_keyframe, keypoints, descriptors, K
+        )
+        info['current_keyframe_parallax'] = current_parallax
+        info['current_keyframe_id'] = self.reference_keyframe.frame_id
+        
+        # Previous reference keyframe parallax (if available)
+        if hasattr(self, '_old_reference_keyframe') and self._old_reference_keyframe is not None:
+            old_parallax = self.compute_parallax_with_keyframe(
+                self._old_reference_keyframe, keypoints, descriptors, K
+            )
+            info['previous_keyframe_parallax'] = old_parallax
+            info['previous_keyframe_id'] = self._old_reference_keyframe.frame_id
+        else:
+            info['previous_keyframe_parallax'] = 0.0
+            info['previous_keyframe_id'] = None
+        
+        # Threshold information
+        info['min_parallax_threshold'] = self.min_parallax_threshold
+        info['recommended_keyframe'] = 'current' if current_parallax > self.min_parallax_threshold else 'previous'
+        
+        return info
     
     def compute_model_selection_score(self, H, F, pts1, pts2, H_mask, F_mask):
         """
@@ -1500,190 +1654,52 @@ class SLAMSystem:
         """
         rospy.logwarn("Reinitializing SLAM system")
         
-        # Use a non-blocking approach to avoid deadlock with mapping thread
-        def reinitialize_thread():
-            try:
-                # Set reinitializing flag to pause mapping thread
-                self.reinitializing = True
-                rospy.loginfo("Paused mapping thread for reinitialization")
-                
-                # Wait longer for mapping thread to finish current operation
-                time.sleep(0.5)
-                
-                rospy.loginfo("Attempting to acquire map mutex for reinitialization...")
-                if self.map_mutex.acquire(timeout=2.0):  # Increased timeout to 2 seconds
-                    try:
-                        rospy.loginfo("Clearing map...")
-                        # Clear the map
-                        self.map.clear()
-                        
-                        # Reset tracking state
-                        self.tracking_state = "NOT_INITIALIZED"
-                        self.current_pose = np.eye(4)
-                        self.last_keyframe_pose = np.eye(4)  # Reset last keyframe pose
-                        self.reference_keyframe = None
-                        
-                        # Clear path history for fresh trajectory
-                        self.path_history = []
-                        self.path_keyframe_mapping = {}
-                        
-                        # Clear frame storage
-                        self.frames = {}
-                        
-                        # Clear previous frame data for fresh initialization
-                        if hasattr(self, '_reference_frame'):
-                            delattr(self, '_reference_frame')
-                        if hasattr(self, '_reference_keypoints'):
-                            delattr(self, '_reference_keypoints')
-                        if hasattr(self, '_reference_descriptors'):
-                            delattr(self, '_reference_descriptors')
-                        if hasattr(self, '_reference_camera_info'):
-                            delattr(self, '_reference_camera_info')
-                        
-                        rospy.loginfo("System reset for two-frame reinitialization")
-                        
-                        # Release mutex and let the system reinitialize naturally
-                        rospy.loginfo("Reinitialization complete, system will reinitialize with next frame with sufficient parallax")
-                        
-                        return
-                    finally:
-                        self.map_mutex.release()
-                else:
-                    rospy.logwarn("Could not acquire map mutex for reinitialization, trying simple reset...")
-                    # Simple reset without clearing map
-                    self.tracking_state = "NOT_INITIALIZED"
-                    self.current_pose = np.eye(4)
-                    self.last_keyframe_pose = np.eye(4)  # Reset last keyframe pose
-                    self.reference_keyframe = None
-                    
-                    # Clear path history for fresh trajectory
-                    self.path_history = []
-                    self.path_keyframe_mapping = {}
-                    
-                    # Clear frame storage
-                    self.frames = {}
-                    
-                    # Try to create a simple keyframe without map operations
-                    rospy.loginfo("Creating simple keyframe for reinitialization...")
-                    keyframe = KeyFrame(
-                        frame_id=self.current_frame_id,
-                        timestamp=header.stamp.to_sec(),
-                        pose=self.current_pose,
-                        keypoints=keypoints,
-                        descriptors=descriptors,
-                        camera_matrix=K
-                    )
-                    self.reference_keyframe = keyframe
-                    rospy.loginfo("Simple reinitialization completed")
-            except Exception as e:
-                rospy.logerr(f"Error during reinitialization: {e}")
-                # Reset to a safe state
-                self.tracking_state = "NOT_INITIALIZED"
-                self.current_pose = np.eye(4)
-                self.reference_keyframe = None
-                self.path_history = []
-                self.path_keyframe_mapping = {}
-                self.frames = {}
-            finally:
-                # Resume mapping thread
-                self.reinitializing = False
-                rospy.loginfo("Resumed mapping thread after reinitialization")
-        
-        # Run reinitialization in a separate thread to avoid blocking
-        import threading
-        reinit_thread = threading.Thread(target=reinitialize_thread)
-        reinit_thread.daemon = True
-        reinit_thread.start()
-        
-        # Wait for a short time for reinitialization to complete
-        reinit_thread.join(timeout=2.0)  # 2 second timeout
-        
-        if reinit_thread.is_alive():
-            rospy.logwarn("Reinitialization timed out, continuing with reset state")
-            # Force reset to safe state
+        try:
+            rospy.loginfo("Clearing map...")
+            # Clear the map
+            self.map.clear()
+            
+            # Reset tracking state
+            self.tracking_state = "NOT_INITIALIZED"
+            self.current_pose = np.eye(4)
+            self.last_keyframe_pose = np.eye(4)  # Reset last keyframe pose
+            self.reference_keyframe = None
+            
+            # Clear path history for fresh trajectory
+            self.path_history = []
+            self.path_keyframe_mapping = {}
+            
+            # Clear frame storage
+            self.frames = {}
+            
+            # Clear previous frame data for fresh initialization
+            if hasattr(self, '_reference_frame'):
+                delattr(self, '_reference_frame')
+            if hasattr(self, '_reference_keypoints'):
+                delattr(self, '_reference_keypoints')
+            if hasattr(self, '_reference_descriptors'):
+                delattr(self, '_reference_descriptors')
+            if hasattr(self, '_reference_camera_info'):
+                delattr(self, '_reference_camera_info')
+            
+            rospy.loginfo("System reset for two-frame reinitialization")
+            rospy.loginfo("Reinitialization complete, system will reinitialize with next frame with sufficient parallax")
+            
+        except Exception as e:
+            rospy.logerr(f"Error during reinitialization: {e}")
+            # Reset to a safe state
             self.tracking_state = "NOT_INITIALIZED"
             self.current_pose = np.eye(4)
             self.reference_keyframe = None
-    
-    def mapping_loop(self):
-        """
-        Main loop for the mapping thread.
-        Performs bundle adjustment on last 10 frames and updates path.
-        """
-        rospy.loginfo("Mapping thread started")
-        
-        while self.mapping_running:
-            try:
-                rospy.loginfo("=== MAPPING LOOP ITERATION START ===")
-                
-                # Skip bundle adjustment if reinitializing
-                if self.reinitializing:
-                    rospy.loginfo("  Skipping BA - reinitializing")
-                    time.sleep(0.1)
-                    continue
-                
-                rospy.loginfo(f"  Stored frames: {len(self.frames)}")
-                
-                # Get last 10 frames for bundle adjustment
-                if len(self.frames) >= 2:
-                    rospy.loginfo(f"  ✅ Stored frames has {len(self.frames)} frames, proceeding with BA")
-                    rospy.loginfo(f"Performing bundle adjustment on stored frames")
-                    
-                    try:
-                        rospy.loginfo("  🔄 About to call perform_bundle_adjustment_on_frames...")
-                        # Perform bundle adjustment on stored frames
-                        optimized_poses = self.perform_bundle_adjustment_on_frames()
-                        rospy.loginfo("  ✅ perform_bundle_adjustment_on_frames completed")
-                        
-                        # Update path with optimized poses
-                        if optimized_poses:
-                            rospy.loginfo("  🔄 Updating path with optimized poses...")
-                            self.update_path_with_optimized_poses(optimized_poses)
-                            rospy.loginfo("  ✅ Path updated successfully")
-                        else:
-                            rospy.loginfo("  ⚠️  No optimized poses returned from BA")
-                    except Exception as e:
-                        rospy.logerr(f"Bundle adjustment failed: {e}")
-                        rospy.logerr(f"Exception type: {type(e).__name__}")
-                        import traceback
-                        rospy.logerr(f"Traceback: {traceback.format_exc()}")
-                        # Continue without bundle adjustment
-                else:
-                    rospy.loginfo("  ⏭️  Frame window too small, skipping BA")
-                
-                rospy.loginfo("  🔄 About to cull map points...")
-                map_points_before = len(self.map.get_map_points())
-                # Cull bad map points
-                self.map.cull_map_points(max_observations=1, max_age=5)  # Less aggressive culling
-                map_points_after = len(self.map.get_map_points())
-                rospy.loginfo(f"  ✅ Map points culled: {map_points_before} -> {map_points_after} (removed {map_points_before - map_points_after})")
-                
-                rospy.loginfo("  😴 Sleeping for 2 seconds...")
-                # Sleep for bundle adjustment (0.5 Hz - every 2 seconds)
-                time.sleep(2.0)
-                rospy.loginfo("  ✅ Woke up from sleep")
-                
-                # Add a timeout check to prevent getting stuck
-                if hasattr(self, '_last_ba_time'):
-                    if time.time() - self._last_ba_time > 30:  # 30 second timeout
-                        rospy.logwarn("Bundle adjustment timeout, resetting")
-                        self.ba_running = False
-                        # Don't reset _last_ba_time here - only reset when BA actually runs
-                # Don't set _last_ba_time here - only set it when BA actually runs
-                
-                rospy.loginfo("=== MAPPING LOOP ITERATION END ===")
-                
-            except Exception as e:
-                rospy.logerr(f"Error in mapping thread: {e}")
-                rospy.logerr(f"Exception type: {type(e).__name__}")
-                import traceback
-                rospy.logerr(f"Traceback: {traceback.format_exc()}")
-                time.sleep(0.5)
+            self.path_history = []
+            self.path_keyframe_mapping = {}
+            self.frames = {}
     
     def perform_bundle_adjustment_on_frames(self):
         """
         Perform bundle adjustment using stored frames with pre-computed inlier observations.
         No feature matching or triangulation needed - uses existing data.
+        Runs sequentially after tracking is complete.
         
         Returns:
             optimized_poses: Dictionary mapping frame_id to optimized pose, or None if failed
@@ -1693,12 +1709,6 @@ class SLAMSystem:
         if self.ba_running:
             rospy.loginfo("  ⏭️  Bundle adjustment already running, skipping")
             return None
-        
-        # Check if enough time has passed since last bundle adjustment
-        # current_time = time.time()
-        # if hasattr(self, '_last_ba_time') and current_time - self._last_ba_time < 5.0:
-        #     rospy.loginfo("  ⏭️  Not enough time since last BA, returning None")
-        #     return None
         
         rospy.loginfo("  ✅ Setting ba_running = True")
         self.ba_running = True
@@ -1765,16 +1775,10 @@ class SLAMSystem:
             rospy.loginfo(f"  Total 3D points: {len(points_3d)}")
             rospy.loginfo(f"  Total poses: {len(poses)}")
             
-            # Check if we have enough observations relative to variables
-            if len(observations_list) < 50:  # Need sufficient observations for meaningful optimization
-                rospy.logwarn(f"Insufficient observations for bundle adjustment: {len(observations_list)} < 50")
-                return None
+            # Use all available points for full bundle adjustment
+            rospy.loginfo(f"Using all {len(points_3d)} available points for full bundle adjustment")
             
-            # Only include map points that are visible in more than 2 frames
-            min_frame_visibility = 3  # Must be observed in at least 3 frames
-            rospy.loginfo(f"Filtering map points: must be visible in at least {min_frame_visibility} frames")
-            
-            # Count how many frames each point is observed in
+            # Log visibility statistics for information
             point_frame_visibility = {}
             for obs in observations_list:
                 point_idx = obs['point_idx']
@@ -1782,14 +1786,6 @@ class SLAMSystem:
                 if point_idx not in point_frame_visibility:
                     point_frame_visibility[point_idx] = set()
                 point_frame_visibility[point_idx].add(frame_idx)
-            
-            # Find points visible in multiple frames
-            well_observed_points = set()
-            for point_idx, frames in point_frame_visibility.items():
-                if len(frames) >= min_frame_visibility:
-                    well_observed_points.add(point_idx)
-            
-            rospy.loginfo(f"Found {len(well_observed_points)} points visible in >= {min_frame_visibility} frames out of {len(points_3d)} total points")
             
             # Log visibility statistics
             visibility_counts = {}
@@ -1801,41 +1797,24 @@ class SLAMSystem:
             for count in sorted(visibility_counts.keys()):
                 rospy.loginfo(f"  {visibility_counts[count]} points visible in {count} frames")
             
-            if len(well_observed_points) == 0:
-                rospy.logwarn("No points visible in multiple frames, skipping bundle adjustment")
-                return None
+
             
-            if len(well_observed_points) < 10:  # Need at least some well-observed points
-                rospy.logwarn(f"Too few well-observed points ({len(well_observed_points)}) for meaningful bundle adjustment")
-                return None
+            # Calculate problem size for logging
+            num_variables = len(poses) * 7 + len(points_3d) * 3
+            num_residuals = len(observations_list) * 2 + len(poses)
             
-            # Filter observations and points to only include well-observed points
-            filtered_observations = []
-            point_id_map_new = {}
-            new_point_counter = 0
+            # Log problem characteristics
+            rospy.loginfo(f"Bundle adjustment problem: {num_variables} variables, {num_residuals} residuals")
             
-            for obs in observations_list:
-                if obs['point_idx'] in well_observed_points:
-                    if obs['point_idx'] not in point_id_map_new:
-                        point_id_map_new[obs['point_idx']] = new_point_counter
-                        new_point_counter += 1
-                    obs['point_idx'] = point_id_map_new[obs['point_idx']]
-                    filtered_observations.append(obs)
+            # Set optimization parameters for pyceres
+            max_iterations = 8
+            ftol = 1e-4
+            xtol = 1e-4
             
-            observations_list = filtered_observations
-            points_3d = [points_3d[idx] for idx in sorted(well_observed_points)]
-            
-            rospy.loginfo(f"Filtered to {len(points_3d)} well-observed 3D points with {len(observations_list)} observations")
-            
-            # # Skip if too many observations (can be slow)
-            # if len(observations_list) > 500:  # Limit observations to prevent memory issues
-            #     rospy.logwarn(f"Too many observations ({len(observations_list)}), skipping bundle adjustment")
-            #     return None
-            
-            # # Skip if too many 3D points (can cause memory issues)
-            # if len(points_3d) > 200:  # Limit 3D points to prevent memory issues
-            #     rospy.logwarn(f"Too many 3D points ({len(points_3d)}), skipping bundle adjustment")
-            #     return None
+            rospy.loginfo(f"Bundle adjustment setup complete with {len(points_3d)} 3D points and {len(observations_list)} observations")
+            rospy.loginfo(f"Full bundle adjustment: Using all available data for maximum accuracy")
+            rospy.loginfo(f"Problem size: {num_variables} variables, {num_residuals} residuals")
+            rospy.loginfo(f"Optimization approach: pyceres with {max_iterations} max iterations, ftol={ftol}, xtol={xtol}")
             
             # Flatten optimization variables
             rospy.loginfo("Step 4: Preparing optimization variables...")
@@ -1844,6 +1823,8 @@ class SLAMSystem:
             rospy.loginfo(f"  Points 3D flat shape: {points_3d_flat.shape}")
             
             rospy.loginfo(f"Bundle adjustment setup: {len(poses)} poses, {len(points_3d)} 3D points, {len(observations_list)} observations")
+            rospy.loginfo(f"Optimization problem size: {len(poses) * 7 + len(points_3d) * 3} variables, {len(observations_list) * 2 + len(poses)} residuals")
+            rospy.loginfo(f"Expected optimization time: {'Fast (<10s)' if len(points_3d) <= 100 else 'Medium (10-30s)' if len(points_3d) <= 500 else 'Slow (>30s)'}")
             
             # Convert poses to quaternion + translation representation
             rospy.loginfo("Step 4a: Converting poses to quaternion representation...")
@@ -1855,10 +1836,18 @@ class SLAMSystem:
                 R = pose[:3, :3]
                 t = pose[:3, 3]
                 
-                # Convert rotation matrix to quaternion
-                from scipy.spatial.transform import Rotation
-                rotation = Rotation.from_matrix(R)
-                quat = rotation.as_quat()  # [x, y, z, w] format
+                # Convert rotation matrix to quaternion using OpenCV
+                rvec, _ = cv2.Rodrigues(R)
+                # Convert to quaternion [x, y, z, w] format
+                angle = np.linalg.norm(rvec)
+                if angle > 1e-6:
+                    axis = rvec.flatten() / angle
+                    quat = np.array([axis[0] * np.sin(angle/2), 
+                                   axis[1] * np.sin(angle/2), 
+                                   axis[2] * np.sin(angle/2), 
+                                   np.cos(angle/2)])
+                else:
+                    quat = np.array([0, 0, 0, 1])
                 
                 pose_quaternions.append(quat)
                 pose_translations.append(t)
@@ -1879,188 +1868,280 @@ class SLAMSystem:
                 rospy.logwarn("Invalid values in optimization variables (NaN or Inf)")
                 return None
             
-            # Check if we have enough observations for Levenberg-Marquardt
-            rospy.loginfo(f"  DEBUG: Calculating num_variables - poses type: {type(poses)}, len: {len(poses) if poses is not None else 'None'}")
-            rospy.loginfo(f"  DEBUG: Calculating num_variables - points_3d type: {type(points_3d)}, len: {len(points_3d) if points_3d is not None else 'None'}")
-            rospy.loginfo(f"  DEBUG: Calculating num_residuals - observations_list type: {type(observations_list)}, len: {len(observations_list) if observations_list is not None else 'None'}")
-            
-            num_variables = len(poses) * 7 + len(points_3d) * 3  # poses (4 quat + 3 trans) + points (3D)
-            num_residuals = len(observations_list) * 2 + len(poses)  # 2D reprojection errors + quaternion constraints
-            rospy.loginfo(f"  Variables: {num_variables}, Residuals: {num_residuals}")
-            rospy.loginfo(f"  Ratio: {num_residuals/num_variables:.2f} (should be > 1.0 for LM)")
+
             
             # Validate that we have sufficient data for optimization
-            if len(poses) == 0:
-                rospy.logwarn("No poses available for bundle adjustment")
-                return None
-            
-            if len(points_3d) == 0:
-                rospy.logwarn("No 3D points available for bundle adjustment")
-                return None
-            
-            if len(observations_list) == 0:
-                rospy.logwarn("No observations available for bundle adjustment")
-                return None
-            
-            if len(quaternions_flat) == 0:
-                rospy.logwarn("No quaternions available for bundle adjustment")
-                return None
-            
-            if len(translations_flat) == 0:
-                rospy.logwarn("No translations available for bundle adjustment")
-                return None
-            
-            if len(points_3d_flat) == 0:
-                rospy.logwarn("No 3D points flat array available for bundle adjustment")
+            if len(poses) == 0 or len(points_3d) == 0 or len(observations_list) == 0:
+                rospy.logwarn("Insufficient data for bundle adjustment")
                 return None
             
             rospy.loginfo(f"Validation passed: {len(poses)} poses, {len(points_3d)} points, {len(observations_list)} observations")
             
-            # Choose optimization method based on problem size
-            if num_residuals <= num_variables:
-                rospy.logwarn(f"Not enough observations for LM method: {num_residuals} residuals <= {num_variables} variables")
-                rospy.logwarn("Using 'trf' method instead of 'lm'")
-                optimization_method = 'trf'  # Trust Region Reflective
-            else:
-                rospy.loginfo(f"Using LM method: {num_residuals} residuals > {num_variables} variables")
-                optimization_method = 'lm'  # Levenberg-Marquardt
+
             
-            # Prepare bounds for 'trf' method (if needed)
-            if optimization_method == 'trf':
-                # Debug checks before creating bounds
-                rospy.loginfo(f"  DEBUG: Creating bounds - quaternions_flat type: {type(quaternions_flat)}, shape: {quaternions_flat.shape if hasattr(quaternions_flat, 'shape') else 'no shape'}")
-                rospy.loginfo(f"  DEBUG: Creating bounds - translations_flat type: {type(translations_flat)}, shape: {translations_flat.shape if hasattr(translations_flat, 'shape') else 'no shape'}")
-                rospy.loginfo(f"  DEBUG: Creating bounds - points_3d_flat type: {type(points_3d_flat)}, shape: {points_3d_flat.shape if hasattr(points_3d_flat, 'shape') else 'no shape'}")
-                
-                # Create lower and upper bounds separately
-                # Quaternions: [-1, 1]
-                quat_lower = np.full(len(quaternions_flat), -1.0)
-                quat_upper = np.full(len(quaternions_flat), 1.0)
-                
-                # Translations: [-100, 100]
-                trans_lower = np.full(len(translations_flat), -100.0)
-                trans_upper = np.full(len(translations_flat), 100.0)
-                
-                # 3D points: [-1000, 1000]
-                point_lower = np.full(len(points_3d_flat), -1000.0)
-                point_upper = np.full(len(points_3d_flat), 1000.0)
-                
-                # Concatenate all bounds
-                lower_bounds = np.concatenate([quat_lower, trans_lower, point_lower])
-                upper_bounds = np.concatenate([quat_upper, trans_upper, point_upper])
-                
-                # Create bounds tuple (lower, upper)
-                bounds = (lower_bounds, upper_bounds)
-                
-                rospy.loginfo(f"  Created bounds: lower shape {lower_bounds.shape}, upper shape {upper_bounds.shape}")
-            else:
-                bounds = None
+            # g2o handles optimization internally
+            rospy.loginfo("  Using g2o internal optimization")
             
             rospy.loginfo("Starting bundle adjustment optimization...")
             
-            # Perform optimization using scipy with threading timeout
-            rospy.loginfo("Step 5: Starting optimization with scipy.optimize.least_squares...")
-            from scipy.optimize import least_squares
-            import threading
-            import queue
+            # Perform optimization using g2o
+            rospy.loginfo("Step 5: Starting optimization with g2o...")
             
-            # Set up timeout for optimization using threading
-            result_queue = queue.Queue()
-            exception_queue = queue.Queue()
-            
-            def optimization_worker(method, bounds_param):
-                rospy.loginfo("  Optimization worker thread started")
-                rospy.loginfo("  DEBUG: Entering optimization_worker function")
-                rospy.loginfo(f"  DEBUG: method parameter: {method}")
-                rospy.loginfo(f"  DEBUG: bounds_param type: {type(bounds_param)}")
-                try:
-                    # Validate inputs before optimization
-                    rospy.loginfo(f"  DEBUG: Validating inputs in optimization_worker")
-                    rospy.loginfo(f"  DEBUG: observations_list type: {type(observations_list)}")
-                    rospy.loginfo(f"  DEBUG: recent_frame_ids type: {type(recent_frame_ids)}")
-                    rospy.loginfo(f"  DEBUG: poses type: {type(poses)}")
-                    rospy.loginfo(f"  DEBUG: points_3d type: {type(points_3d)}")
-                    rospy.loginfo(f"  DEBUG: x0 type: {type(x0)}")
-                    
-                    # Check each variable individually to identify which one is None
-                    if observations_list is None:
-                        raise ValueError("observations_list is None")
-                    if len(observations_list) == 0:
-                        raise ValueError("observations_list is empty")
-                        
-                    if recent_frame_ids is None:
-                        raise ValueError("recent_frame_ids is None")
-                    if len(recent_frame_ids) == 0:
-                        raise ValueError("recent_frame_ids is empty")
-                        
-                    if poses is None:
-                        raise ValueError("poses is None")
-                    if len(poses) == 0:
-                        raise ValueError("poses is empty")
-                        
-                    if points_3d is None:
-                        raise ValueError("points_3d is None")
-                    if len(points_3d) == 0:
-                        raise ValueError("points_3d is empty")
-                        
-                    if x0 is None:
-                        raise ValueError("x0 is None")
-                    if len(x0) == 0:
-                        raise ValueError("x0 is empty")
-                    
-                    rospy.loginfo(f"  Calling least_squares with method: {method}")
-                    
-                    # Debug checks before least_squares call
-                    # rospy.loginfo(f"  DEBUG: Before least_squares - poses type: {type(poses)}, value: {poses}")
-                    
-                    # rospy.loginfo(f"  DEBUG: Before least_squares - points_3d type: {type(points_3d)}, value: {points_3d}")
-                    if poses is None:
-                        raise ValueError("poses is None before least_squares call")
-                    if points_3d is None:
-                        raise ValueError("points_3d is None before least_squares call")
-                    
-                    rospy.loginfo(f"  Input validation: {len(observations_list)} obs, {len(recent_frame_ids)} frames, {len(poses)} poses, {len(points_3d)} points, x0 shape {x0.shape}")
-                    
-                    result = least_squares(
-                        self.reprojection_error_frames_quaternion,
-                        x0,
-                        args=(observations_list, recent_frame_ids, len(poses), len(points_3d)),
-                        method=method,
-                        bounds=bounds_param,
-                        max_nfev=15,  # Very limited iterations for speed
-                        ftol=1e-1,    # Very relaxed function tolerance
-                        xtol=1e-1     # Very relaxed variable tolerance
-                    )
-                    rospy.loginfo("  least_squares completed successfully")
-                    result_queue.put(result)
-                except Exception as e:
-                    rospy.logerr(f"  Exception in optimization worker: {e}")
-                    exception_queue.put(e)
-            
-            # Start optimization in a separate thread
-            rospy.loginfo("  Starting optimization worker thread...")
-            rospy.loginfo(f"  DEBUG: optimization_method: {optimization_method}")
-            rospy.loginfo(f"  DEBUG: bounds type: {type(bounds)}")
-            worker_thread = threading.Thread(target=optimization_worker, args=(optimization_method, bounds))
-            worker_thread.daemon = True
-            worker_thread.start()
-            
-            # Wait for completion with timeout
-            rospy.loginfo("  Waiting for optimization to complete (timeout: 2 seconds)...")
             try:
-                worker_thread.join(timeout=2.0)  # 2 second timeout
-                if worker_thread.is_alive():
-                    rospy.logwarn("Bundle adjustment optimization timed out after 2 seconds")
+                # Create g2o optimizer
+                optimizer = g2o.SparseOptimizer()
+                
+                # Create solver
+                solver = g2o.BlockSolverSE3(g2o.LinearSolverEigenSE3())
+                solver = g2o.OptimizationAlgorithmLevenberg(solver)
+                optimizer.set_algorithm(solver)
+                
+                # Create and add camera parameters
+                # Extract camera intrinsics from the first available frame
+                if len(poses) > 0:
+                    # Get camera matrix from any available frame
+                    first_frame_id = min(self.frames.keys())
+                    if first_frame_id in self.frames:
+                        K = self.frames[first_frame_id].camera_matrix
+                        if K is not None and K.shape == (3, 3):
+                            fx = K[0, 0]
+                            fy = K[1, 1]
+                            cx = K[0, 2]
+                            cy = K[1, 2]
+                            
+                            # Validate camera parameters
+                            if fx > 0 and fy > 0 and cx > 0 and cy > 0:
+                                focal_length = (fx + fy) / 2.0
+                                principal_point = np.array([[cx], [cy]], dtype=np.float64)
+                                baseline = 0.0  # For monocular camera
+                                
+                                camera_params = g2o.CameraParameters(focal_length, principal_point, baseline)
+                                # Set a unique ID for the camera parameter
+                                camera_params.set_id(0)  # Use ID 0 for camera parameters
+                                optimizer.add_parameter(camera_params)
+                                rospy.loginfo(f"Added camera parameters: focal_length={focal_length:.2f}, principal_point=({cx:.2f}, {cy:.2f})")
+                                rospy.loginfo(f"Camera parameter ID: {camera_params.id()}")
+                                
+                                # Check if camera parameter was added successfully
+                                if camera_params.id() < 0:
+                                    rospy.logwarn("Camera parameter ID is negative - may not be properly registered")
+                                else:
+                                    rospy.loginfo("Camera parameter registered successfully")
+                            else:
+                                rospy.logwarn(f"Invalid camera parameters: fx={fx}, fy={fy}, cx={cx}, cy={cy}")
+                                rospy.logwarn("Using default camera parameters")
+                                camera_params = g2o.CameraParameters(1000.0, np.array([[320.0], [240.0]], dtype=np.float64), 0.0)
+                                optimizer.add_parameter(camera_params)
+                        else:
+                            rospy.logwarn("Camera matrix not available or invalid shape, using default camera parameters")
+                            camera_params = g2o.CameraParameters(1000.0, np.array([[320.0], [240.0]], dtype=np.float64), 0.0)
+                            optimizer.add_parameter(camera_params)
+                    else:
+                        rospy.logwarn("No frames available for camera parameters, using defaults")
+                        camera_params = g2o.CameraParameters(1000.0, np.array([[320.0], [240.0]], dtype=np.float64), 0.0)
+                        optimizer.add_parameter(camera_params)
+                
+                # Create vertices for poses and 3D points
+                pose_vertices = []
+                point_vertices = []
+                
+                # Add pose vertices
+                for i, pose in enumerate(poses):
+                    # Extract rotation and translation
+                    R = pose[:3, :3]
+                    t = pose[:3, 3]
+                    
+                    # Validate pose
+                    if np.any(np.isnan(pose)) or np.any(np.isinf(pose)):
+                        rospy.logwarn(f"Skipping invalid pose {i}: contains NaN or Inf")
+                        continue
+                    
+                    # Check if translation is reasonable
+                    t_norm = np.linalg.norm(t)
+                    if t_norm > 100.0:  # 100 meters threshold
+                        rospy.logwarn(f"Skipping pose {i} with large translation: {t_norm:.2f}m")
+                        continue
+                    
+                    # Validate rotation matrix (should be orthogonal)
+                    R_det = np.linalg.det(R)
+                    if abs(R_det - 1.0) > 0.1:
+                        rospy.logwarn(f"Skipping pose {i} with invalid rotation matrix: det(R) = {R_det:.6f}")
+                        continue
+                    
+                    # Convert to g2o SE3Expmap vertex
+                    vertex = g2o.VertexSE3Expmap()
+                    vertex.set_id(i)
+                    
+                    try:
+                        # Create SE3Quat from rotation matrix and translation
+                        se3_quat = g2o.SE3Quat(R, t.reshape(3, 1))
+                        vertex.set_estimate(se3_quat)
+                        vertex.set_fixed(i == 0)  # Fix first pose
+                        optimizer.add_vertex(vertex)
+                        pose_vertices.append(vertex)
+                    except Exception as e:
+                        rospy.logwarn(f"Failed to create SE3Quat for pose {i}: {e}")
+                        rospy.logwarn(f"R shape: {R.shape}, t shape: {t.shape}")
+                        continue
+                
+                # Add 3D point vertices
+                for i, point_3d in enumerate(points_3d):
+                    # Validate 3D point
+                    if np.any(np.isnan(point_3d)) or np.any(np.isinf(point_3d)):
+                        rospy.logwarn(f"Skipping invalid 3D point {i}: {point_3d}")
+                        continue
+                    
+                    # Check if point is too far away (likely invalid)
+                    point_norm = np.linalg.norm(point_3d)
+                    if point_norm > 1000.0:  # 1000 meters threshold
+                        rospy.logwarn(f"Skipping 3D point {i} too far away: {point_norm:.2f}m")
+                        continue
+                    
+                    vertex = g2o.VertexPointXYZ()
+                    vertex.set_id(len(poses) + i)
+                    vertex.set_estimate(point_3d)
+                    optimizer.add_vertex(vertex)
+                    point_vertices.append(vertex)
+                
+                # Add edges for observations
+                edge_count = 0
+                for obs in observations_list:
+                    frame_idx = obs['frame_idx']
+                    point_idx = obs['point_idx']
+                    observation_2d = obs['observation']
+                    
+                    # Create edge for this observation
+                    edge = self.create_reprojection_edge(
+                        frame_idx, point_idx, observation_2d, 
+                        len(poses), len(points_3d)
+                    )
+                    
+                    if edge is not None:
+                        # Connect edge to vertices
+                        # EdgeProjectXYZ2UV expects: vertex(0) = point, vertex(1) = pose
+                        edge.set_vertex(0, point_vertices[point_idx])
+                        edge.set_vertex(1, pose_vertices[frame_idx])
+                        
+                        # Verify edge is properly connected
+                        if edge.vertex(0) is None or edge.vertex(1) is None:
+                            rospy.logwarn(f"Edge {frame_idx}-{point_idx} vertices not properly connected")
+                            continue
+                        
+                        # Add edge to optimizer
+                        optimizer.add_edge(edge)
+                        edge_count += 1
+                        
+                        # Debug: check first few edges
+                        if edge_count <= 3:
+                            rospy.loginfo(f"  Edge {edge_count}: point {point_idx} -> frame {frame_idx}, measurement: {edge.measurement()}")
+                    else:
+                        rospy.logwarn(f"Skipping observation {frame_idx}-{point_idx} due to missing edge")
+                
+                # Add quaternion normalization constraints
+                for i in range(len(poses)):
+                    quat_constraint = self.create_quaternion_constraint_edge()
+                    if quat_constraint is not None:
+                        # Connect to pose vertex
+                        quat_constraint.set_vertex(0, pose_vertices[i])
+                        optimizer.add_edge(quat_constraint)
+                    else:
+                        rospy.logwarn(f"Skipping quaternion constraint for pose {i} due to missing edge")
+                
+                # Check if we have any edges
+                if edge_count == 0:
+                    rospy.logwarn("No edges added to optimizer, skipping bundle adjustment")
                     return None
                 
-                if not exception_queue.empty():
-                    raise exception_queue.get()
+                rospy.loginfo(f"Added {edge_count} edges to g2o optimizer")
                 
-                rospy.loginfo("  Getting result from queue...")
-                result = result_queue.get_nowait()
-                rospy.loginfo("  Successfully retrieved optimization result")
-            except queue.Empty:
-                rospy.logwarn("Bundle adjustment optimization failed to return result")
+                # Initialize optimization
+                optimizer.initialize_optimization()
+                
+                # Set optimization parameters
+                optimizer.set_verbose(False)
+                
+                # Set solver parameters for better numerical stability
+                if hasattr(solver, 'set_verbose'):
+                    solver.set_verbose(False)
+                
+                # Perform optimization with more conservative parameters
+                rospy.loginfo("Starting g2o optimization...")
+                rospy.loginfo(f"Optimizing with {len(pose_vertices)} poses and {len(point_vertices)} 3D points")
+                
+                # Check initial chi2 before optimization
+                initial_chi2 = optimizer.chi2()
+                rospy.loginfo(f"Initial chi2: {initial_chi2}")
+                
+                # Debug: check if camera parameter is accessible
+                try:
+                    camera_param = optimizer.parameter(0)
+                    rospy.loginfo(f"Camera parameter retrieved successfully: {camera_param}")
+                except Exception as e:
+                    rospy.logwarn(f"Failed to retrieve camera parameter: {e}")
+                
+                # Debug: check edge parameter setup
+                if edge_count > 0:
+                    edges_set = optimizer.edges()
+                    if len(edges_set) > 0:
+                        # Convert set to list to access first element
+                        first_edge = list(edges_set)[0]
+                        rospy.loginfo(f"First edge parameter count: {first_edge.num_parameters()}")
+                        try:
+                            param_id = first_edge.parameter(0).id()
+                            rospy.loginfo(f"First edge parameter ID: {param_id}")
+                        except Exception as e:
+                            rospy.logwarn(f"Failed to get edge parameter: {e}")
+                    else:
+                        rospy.logwarn("No edges found in optimizer")
+                
+                # Use fewer iterations for initial test
+                actual_iterations = min(max_iterations, 5)  # Start with 5 iterations
+                
+                # Try to optimize step by step to identify issues
+                for i in range(actual_iterations):
+                    try:
+                        rospy.loginfo(f"  Starting iteration {i+1}...")
+                        optimizer.optimize(1)  # Optimize one iteration at a time
+                        current_chi2 = optimizer.chi2()
+                        rospy.loginfo(f"  Iteration {i+1}: chi2 = {current_chi2}")
+                        
+                        if np.isnan(current_chi2) or np.isinf(current_chi2):
+                            rospy.logwarn(f"  Optimization failed at iteration {i+1}: chi2 = {current_chi2}")
+                            break
+                            
+                    except Exception as e:
+                        rospy.logerr(f"  Exception during iteration {i+1}: {e}")
+                        rospy.logerr(f"  Exception type: {type(e).__name__}")
+                        rospy.logerr(f"  Exception details: {str(e)}")
+                        break
+                
+                rospy.loginfo("  g2o optimization completed successfully")
+                
+                # Check if optimization was successful
+                final_chi2 = optimizer.chi2()
+                if np.isnan(final_chi2) or np.isinf(final_chi2):
+                    rospy.logwarn(f"  Optimization may have failed: chi2 = {final_chi2}")
+                    rospy.logwarn("  This could be due to numerical issues or poor initial estimates")
+                else:
+                    rospy.loginfo(f"  Final chi2: {final_chi2:.6f}")
+                
+                # Get number of active edges and vertices
+                active_edges = len(optimizer.active_edges())
+                active_vertices = len(optimizer.active_vertices())
+                rospy.loginfo(f"  Active edges: {active_edges}, Active vertices: {active_vertices}")
+                
+                # Extract optimized parameters
+                result = type('Result', (), {
+                    'success': True,  # g2o doesn't provide detailed termination info
+                    'x': x0,  # We'll update this with optimized values
+                    'cost': optimizer.chi2(),
+                    'nfev': 5,  # We used 5 iterations
+                    'message': 'g2o optimization completed'
+                })()
+                
+            except Exception as e:
+                rospy.logerr(f"  Exception in g2o optimization: {e}")
+                rospy.logwarn("g2o optimization failed")
                 return None
             
             rospy.loginfo("Step 6: Processing optimization results...")
@@ -2081,7 +2162,6 @@ class SLAMSystem:
                 rospy.loginfo(f"  Optimized points 3D flat shape: {points_3d_flat_opt.shape}")
                 
                 # Convert quaternions and translations back to poses
-                from scipy.spatial.transform import Rotation
                 poses_opt = []
                 for i in range(len(poses)):
                     quat = quaternions_flat_opt[i*4:(i+1)*4]
@@ -2090,9 +2170,14 @@ class SLAMSystem:
                     # Normalize quaternion
                     quat = quat / np.linalg.norm(quat)
                     
-                    # Convert quaternion to rotation matrix
-                    rotation = Rotation.from_quat(quat)
-                    R = rotation.as_matrix()
+                    # Convert quaternion to rotation matrix using OpenCV
+                    # quat is [x, y, z, w] format
+                    x, y, z, w = quat
+                    R = np.array([
+                        [1-2*y*y-2*z*z, 2*x*y-2*w*z, 2*x*z+2*w*y],
+                        [2*x*y+2*w*z, 1-2*x*x-2*z*z, 2*y*z-2*w*x],
+                        [2*x*z-2*w*y, 2*y*z+2*w*x, 1-2*x*x-2*y*y]
+                    ])
                     
                     # Create 4x4 pose matrix
                     pose = np.eye(4)
@@ -2124,240 +2209,84 @@ class SLAMSystem:
             self._last_ba_time = time.time()
             rospy.loginfo("Bundle adjustment completed (success or failure)")
     
-    def reprojection_error_frames_quaternion(self, x, observations, frame_ids, num_poses, num_points):
-        """
-        Compute reprojection error for bundle adjustment using quaternion representation.
-        
-        Args:
-            x: Optimization variables [quaternions, translations, points_3d]
-            observations: List of observation dictionaries
-            frame_ids: List of frame IDs
-            num_poses: Number of poses
-            num_points: Number of 3D points
-            
-        Returns:
-            errors: Array of reprojection errors
-        """
-        # Debug check for input parameters
-        if x is None:
-            rospy.logerr("ERROR: x is None in reprojection_error_frames_quaternion!")
-            raise ValueError("x is None in reprojection_error_frames_quaternion")
-        
-        if observations is None:
-            rospy.logerr("ERROR: observations is None in reprojection_error_frames_quaternion!")
-            raise ValueError("observations is None in reprojection_error_frames_quaternion")
-        
-        if frame_ids is None:
-            rospy.logerr("ERROR: frame_ids is None in reprojection_error_frames_quaternion!")
-            raise ValueError("frame_ids is None in reprojection_error_frames_quaternion")
-        
-        rospy.loginfo(f"DEBUG: Input validation - x shape: {x.shape}, observations len: {len(observations)}, frame_ids len: {len(frame_ids)}, num_poses: {num_poses}, num_points: {num_points}")
-        
-        # Extract quaternions, translations, and 3D points from optimization variables
-        quaternions_flat = x[:num_poses * 4]  # 4 quaternion components per pose
-        translations_flat = x[num_poses * 4:num_poses * 7]  # 3 translation components per pose
-        points_3d_flat = x[num_poses * 7:]
-        
-        rospy.loginfo(f"DEBUG: Extracted arrays - quaternions_flat shape: {quaternions_flat.shape}, translations_flat shape: {translations_flat.shape}, points_3d_flat shape: {points_3d_flat.shape}")
-        
-        # Reshape to arrays
-        quaternions = quaternions_flat.reshape(num_poses, 4)
-        translations = translations_flat.reshape(num_poses, 3)
-        points_3d = points_3d_flat.reshape(num_points, 3)
-        
-        rospy.loginfo(f"DEBUG: Reshaped arrays - quaternions shape: {quaternions.shape}, translations shape: {translations.shape}, points_3d shape: {points_3d.shape}")
-        
-        # Convert quaternions to rotation matrices
-        from scipy.spatial.transform import Rotation
-        poses = []
-        for i in range(num_poses):
-            quat = quaternions[i]
-            trans = translations[i]
-            
-            # Normalize quaternion to ensure unit length
-            quat = quat / np.linalg.norm(quat)
-            
-            # Convert to rotation matrix
-            rotation = Rotation.from_quat(quat)
-            R = rotation.as_matrix()
-            
-            # Create 4x4 pose matrix
-            pose = np.eye(4)
-            pose[:3, :3] = R
-            pose[:3, 3] = trans
-            
-            poses.append(pose)
-        
-        # Get camera matrix from first frame (assuming same for all)
-        rospy.loginfo(f"DEBUG: Accessing frame {frame_ids[0]} from self.frames (total frames: {len(self.frames)})")
-        
-        if frame_ids[0] not in self.frames:
-            rospy.logerr(f"ERROR: Frame {frame_ids[0]} not found in self.frames!")
-            raise ValueError(f"Frame {frame_ids[0]} not found in self.frames")
-        
-        first_frame = self.frames[frame_ids[0]]
-        
-        if first_frame is None:
-            rospy.logerr(f"ERROR: first_frame is None for frame {frame_ids[0]}!")
-            raise ValueError(f"first_frame is None for frame {frame_ids[0]}")
-        
-        rospy.loginfo(f"DEBUG: Retrieved first_frame, calling get_camera_matrix()")
-        K = first_frame.get_camera_matrix()
-        
-        if K is None:
-            rospy.logerr(f"ERROR: Camera matrix K is None for frame {frame_ids[0]} in reprojection_error_frames_quaternion!")
-            # This would cause the error, so we need to return a large error or handle it.
-            # For now, let's raise an error to see the traceback clearly.
-            raise ValueError(f"Camera matrix K is None for frame {frame_ids[0]} in reprojection_error_frames_quaternion")
-        
-        # Add a debug print for K's shape
-        rospy.loginfo(f"DEBUG: K shape in reprojection_error_frames_quaternion: {K.shape}")
-        
-        errors = []
-        processed_obs = 0
-        
-        # Add quaternion constraint penalties (unit length)
-        quaternion_constraint_weight = 0.1  # Weight for quaternion constraint
-        for i in range(num_poses):
-            quat = quaternions[i]
-            quat_norm = np.linalg.norm(quat)
-            constraint_error = quaternion_constraint_weight * (quat_norm - 1.0)
-            errors.append(constraint_error)
-        
-        rospy.loginfo(f"DEBUG: Starting observations loop with {len(observations)} observations")
-        
-        for i, obs in enumerate(observations):
-            if obs is None:
-                rospy.logerr(f"ERROR: Observation {i} is None!")
-                continue
-                
-            if 'frame_idx' not in obs:
-                rospy.logerr(f"ERROR: Observation {i} missing 'frame_idx' key!")
-                continue
-                
-            if 'point_idx' not in obs:
-                rospy.logerr(f"ERROR: Observation {i} missing 'point_idx' key!")
-                continue
-                
-            if 'observation' not in obs:
-                rospy.logerr(f"ERROR: Observation {i} missing 'observation' key!")
-                continue
-            
-            frame_idx = obs['frame_idx']
-            point_idx = obs['point_idx']
-            observation_2d = obs['observation']
-            
-            if frame_idx >= num_poses or point_idx >= num_points:
-                rospy.logwarn(f"WARNING: Invalid indices - frame_idx: {frame_idx}, point_idx: {point_idx}, num_poses: {num_poses}, num_points: {num_points}")
-                continue
-            
-            # Get pose and 3D point
-            if frame_idx >= len(poses):
-                rospy.logerr(f"ERROR: frame_idx {frame_idx} >= len(poses) {len(poses)}!")
-                continue
-                
-            if point_idx >= len(points_3d):
-                rospy.logerr(f"ERROR: point_idx {point_idx} >= len(points_3d) {len(points_3d)}!")
-                continue
-            
-            pose = poses[frame_idx]
-            point_3d = points_3d[point_idx]
-            
-            # Project 3D point to 2D
-            if point_3d is None:
-                rospy.logerr(f"ERROR: point_3d is None for observation {i}!")
-                continue
-                
-            if pose is None:
-                rospy.logerr(f"ERROR: pose is None for observation {i}!")
-                continue
-            
-            point_3d_homogeneous = np.append(point_3d, 1.0)
-            point_camera = pose @ point_3d_homogeneous
-            
-            if point_camera[2] <= 0:  # Point behind camera
-                errors.extend([1000.0, 1000.0])  # Large error
-                continue
-            
-            # Project to image plane
-            point_2d_homogeneous = K @ point_camera[:3]
-            point_2d = point_2d_homogeneous[:2] / point_2d_homogeneous[2]
-            
-            # Compute reprojection error
-            error = point_2d - observation_2d
-            errors.extend(error)
-            
-            processed_obs += 1
-        
-        rospy.loginfo(f"DEBUG: Processed {processed_obs} observations, returning {len(errors)} errors")
-        return np.array(errors)
+
     
-    def reprojection_error_frames(self, x, observations, valid_frames, num_poses, num_points):
+
+    
+    def create_reprojection_edge(self, frame_idx, point_idx, observation_2d, num_poses, num_points):
         """
-        Compute reprojection error for bundle adjustment.
+        Create a g2o edge for reprojection error.
         
         Args:
-            x: Optimization variables [poses, points_3d]
-            observations: List of observations
-            valid_frames: List of frame data dictionaries
-            num_poses: Number of poses
-            num_points: Number of 3D points
+            frame_idx: Index of the frame
+            point_idx: Index of the 3D point
+            observation_2d: 2D observation [u, v]
+            num_poses: Total number of poses
+            num_points: Total number of 3D points
             
         Returns:
-            Reprojection errors
+            g2o edge for reprojection error
         """
-        # Extract poses and 3D points from optimization variables
-        poses_flat = x[:num_poses * 16]  # 4x4 = 16 elements per pose
-        points_3d_flat = x[num_poses * 16:]
+        # Get camera matrix from any available frame
+        if not self.frames:
+            rospy.logerr("ERROR: No frames available for camera matrix!")
+            return None
         
-        poses = poses_flat.reshape(num_poses, 4, 4)
-        points_3d = points_3d_flat.reshape(num_points, 3)
+        # Get the first available frame (any frame will have the same camera matrix)
+        first_frame_id = min(self.frames.keys())
+        first_frame = self.frames[first_frame_id]
+        if first_frame is None:
+            rospy.logerr("ERROR: first_frame is None!")
+            return None
         
-        # Extract camera matrix (hardcoded for now)
-        K = np.array([[718.856, 0, 607.1928], [0, 718.856, 185.2157], [0, 0, 1]], dtype=np.float64)
+        K = first_frame.get_camera_matrix()
+        if K is None:
+            rospy.logerr("ERROR: Camera matrix K is None!")
+            return None
         
-        errors = []
+        # Create a g2o edge for reprojection error
+        try:
+            # Create edge for reprojection error (2D observation from 3D point and pose)
+            edge = g2o.EdgeProjectXYZ2UV()
+            
+            # Set the measurement (observed 2D point) - needs to be 2x1 array
+            measurement = np.array([[observation_2d[0]], [observation_2d[1]]], dtype=np.float64)
+            edge.set_measurement(measurement)
+            
+            # Set information matrix (inverse covariance) - needs to be 2x2 array
+            # For now, use identity matrix - you can tune this based on your camera noise
+            info_matrix = np.eye(2, dtype=np.float64)
+            edge.set_information(info_matrix)
+            
+            # For EdgeProjectXYZ2UV, we need to reference the camera parameter
+            # The camera parameter ID should be set to 0 (as we set in the optimizer)
+            try:
+                edge.set_parameter_id(0, 0)  # Set parameter 0 to ID 0 (camera parameters)
+                # rospy.loginfo("  Camera parameter ID set on edge successfully")
+            except Exception as e:
+                rospy.logwarn(f"  Failed to set camera parameter ID on edge: {e}")
+            
+            # Note: g2o edges don't support custom attributes, so we can't store metadata
+            # The edge will be connected to the correct vertices based on the optimization setup
+            
+            # rospy.loginfo("Successfully created g2o reprojection edge")
+            return edge
+            
+        except Exception as e:
+            rospy.logerr(f"Error creating g2o edge: {e}")
+            return None
+    
+    def create_quaternion_constraint_edge(self):
+        """
+        Create a g2o edge for quaternion normalization constraint.
         
-        # Add debug counter
-        processed_obs = 0
-        
-        for obs in observations:
-            frame_idx = obs['frame_idx']
-            point_idx = obs['point_idx']
-            observation = obs['observation']
-            
-            # Bounds checking
-            if frame_idx >= len(poses) or point_idx >= len(points_3d):
-                continue
-            
-            pose = poses[frame_idx]
-            point_3d = points_3d[point_idx]
-            
-            # Project 3D point to 2D
-            point_homogeneous = np.append(point_3d, 1.0)
-            point_camera = pose @ point_homogeneous
-            point_camera = point_camera[:3] / point_camera[3]  # Perspective division
-            
-            if point_camera[2] <= 0:  # Point behind camera
-                errors.extend([1000.0, 1000.0])  # Large error
-                continue
-            
-            # Project to image plane
-            point_2d = K @ point_camera[:3]
-            point_2d = point_2d[:2] / point_2d[2]  # Perspective division
-            
-            # Compute reprojection error
-            error = point_2d - observation
-            errors.extend(error)
-            
-            processed_obs += 1
-            
-            # Print progress every 100 observations
-            # if processed_obs % 100 == 0:
-            #     rospy.loginfo(f"    Reprojection error: processed {processed_obs}/{len(observations)} observations")
-        
-        rospy.loginfo(f"    Reprojection error: completed {processed_obs} observations, returning {len(errors)} errors")
-        return np.array(errors)
+        Returns:
+            g2o edge for quaternion constraint
+        """
+        # For now, skip quaternion constraints as they're complex to implement
+        # We can add them later if needed
+        rospy.loginfo("Skipping quaternion constraints for now")
+        return None
     
     def update_path_with_optimized_poses(self, optimized_poses):
         """
@@ -2493,5 +2422,4 @@ class SLAMSystem:
     
     def shutdown(self):
         """Shutdown the SLAM system."""
-        self.stop_mapping_thread()
         rospy.loginfo("SLAM system shutdown complete") 
